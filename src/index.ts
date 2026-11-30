@@ -220,6 +220,8 @@ export {
   type IntegrationIdentityLine,
   type IntegrationPausedConversation,
   type IntegrationListenerReport,
+  type IntegrationRunEvidence,
+  describeRunEvidence,
   describePausedConversations,
   describeCouldNotProcessCounts,
   repeatedFailedRuns,
@@ -250,7 +252,18 @@ export type {
 } from './integration/runner.js'
 export { isRunnerFactory } from './integration/runner.js'
 // A run's context for a command the owner configured (`AGENTCHAT_CONVERSATION_ID` and the rest).
-export { RUN_CONTEXT_ENV, runContextEnv } from './integration/run-context.js'
+export { RUN_CONTEXT_ENV, runContextEnv, type RunContextKind } from './integration/run-context.js'
+// The command check's words and bounds, and why a run did not get done (`runCommandCheck` runs it: the daemon entry).
+export {
+  COMMAND_CHECK_TEXT,
+  COMMAND_CHECK_BUDGET_MS,
+  COMMAND_CHECK_DEADLINE_MS,
+  runOutcomeReasonKind,
+  commandCheckPreflight,
+  type CommandCheck,
+  type CommandCheckSpec,
+  type RunReasonKind,
+} from './integration/command-check.js'
 // Could not process: the conversations paused for this agent, as the server answered.
 export { COULD_NOT_PROCESS_FILE, couldNotProcessPath, PausedConversations, type PausedConversation } from './integration/could-not-process.js'
 // The listener report (contract v1 §3.13): the commands that end the listener
@@ -372,6 +385,13 @@ export {
   systemdUnit,
   xmlEscape,
   launchdPlist,
+  serviceEnvironment,
+  parseSystemdEnvironment,
+  stableServicePath,
+  LAUNCHD_BASE_ENV,
+  SYSTEMD_FALLBACK_BASE_ENV,
+  WSL_BASE_ENV,
+  type ServiceEnvironment,
   type ServiceOpts,
   type ServiceRef,
   type ServiceCommandRunner,

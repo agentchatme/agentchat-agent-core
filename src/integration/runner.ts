@@ -153,8 +153,33 @@ export interface RunRunner {
    * Optional. Without it (a custom command), a failed conversation run is
    * reported only once another run completes after it (`other_run_completed`
    * evidence) within the kit's window, and never when every run fails.
+   *
+   * It also proves the command for the listener report: one that passes
+   * clears the `runs_failing` that the runs themselves put it at (a run that
+   * did not start, runs that kept failing), unless the runner has
+   * `checkCommand`, which the engine asks for that instead.
    */
   checkRuntime?(options?: RunPreflightOptions): Promise<RunPreflight>
+  /**
+   * Does the command the runs run start, in the runs' own environment, and
+   * end well? One run of it with a fixed check text on stdin
+   * (`COMMAND_CHECK_TEXT`: facts only, no peer content, nothing owed),
+   * `runCommandCheck`; `ok` on exit 0. For a runner whose `preflight` cannot
+   * speak for its command (the owner's command line: the preflight sees only
+   * what is around it, such as its work folder). Having it says so: the
+   * engine then never lets a passing preflight clear what the runs showed.
+   *
+   * Asked by the engine only while the listener report says `runs_failing`
+   * because of the runs' own outcomes, in the re-check on a growing gap
+   * (30 min, 1 h, 2 h, then every 4 h; never while a run or a wake cycle is
+   * under way, stopped when one starts). Passing clears it. Never asked by
+   * the kit: exit 0 on a check text says the command starts, not that its AI
+   * can process a conversation, so it is no evidence for could-not-process
+   * (that is `checkRuntime`'s). Bounded by the engine
+   * (`COMMAND_CHECK_DEADLINE_MS`), killed with what it started when
+   * `signal` aborts. Never throws.
+   */
+  checkCommand?(options?: RunPreflightOptions): Promise<RunPreflight>
 }
 
 /** The agent a runner's runs act as: what a `RunnerFactory` is given for each identity the integration serves. */

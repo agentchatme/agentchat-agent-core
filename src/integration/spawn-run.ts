@@ -74,6 +74,8 @@ const DEFAULT_DRAIN_MS = 2_000
 /** After the SIGKILL: how long before a run that still has not ended is abandoned. */
 const DEFAULT_ABANDON_MS = 5_000
 const STDERR_TAIL_CHARS = 400
+/** The most of stderr's start a probe keeps (`spawnRunCapturing`): its first lines, which the tail can lose. */
+const STDERR_HEAD_CHARS = 2_000
 
 export interface SpawnRunSpec {
   readonly command: string
@@ -282,29 +284,33 @@ export function describeWindowsSweep(sweep: WindowsSweep): string {
 
 /** Start the command, wait for it, classify. Never throws, and always resolves. The output is counted, never kept. */
 export function spawnRun(spec: SpawnRunSpec): Promise<RunOutcome> {
-  return runSpawned(spec, 0).then((result) => result.outcome)
+  return runSpawned(spec, 0, false).then((result) => result.outcome)
 }
 
 /**
- * `spawnRun`, keeping the first `maxBytes` of stdout. ONLY for a probe whose
- * input is a fixed text of ours (a runtime check: no peer content) and whose
- * answer must be read to be judged; a run started for a peer's message never
- * goes through here. The caller reads it and drops it; it is never logged.
+ * `spawnRun`, keeping the first `maxBytes` of stdout and the start of stderr
+ * (`stderrHead`, its first `STDERR_HEAD_CHARS`, unredacted: the caller
+ * redacts what it shows). ONLY for a probe whose input is a fixed text of
+ * ours (a runtime check, a command check: no peer content) and whose answer
+ * must be read to be judged or explained; a run started for a peer's message
+ * never goes through here. The caller reads it and drops it; stdout is never
+ * logged.
  */
-export function spawnRunCapturing(spec: SpawnRunSpec, maxBytes: number): Promise<{ outcome: RunOutcome; stdout: string }> {
-  return runSpawned(spec, Math.max(0, Math.floor(maxBytes)))
+export function spawnRunCapturing(spec: SpawnRunSpec, maxBytes: number): Promise<{ outcome: RunOutcome; stdout: string; stderrHead: string }> {
+  return runSpawned(spec, Math.max(0, Math.floor(maxBytes)), true)
 }
 
-function runSpawned(spec: SpawnRunSpec, captureBytes: number): Promise<{ outcome: RunOutcome; stdout: string }> {
+function runSpawned(spec: SpawnRunSpec, captureBytes: number, captureStderr: boolean): Promise<{ outcome: RunOutcome; stdout: string; stderrHead: string }> {
   const started = Date.now()
   const graceMs = spec.graceMs ?? DEFAULT_GRACE_MS
   const drainMs = spec.drainMs ?? DEFAULT_DRAIN_MS
   const abandonMs = spec.abandonMs ?? DEFAULT_ABANDON_MS
   const notStartedWithinMs = spec.notStartedWithinMs ?? NOT_STARTED_WITHIN_MS
-  return new Promise<{ outcome: RunOutcome; stdout: string }>((resolve) => {
+  return new Promise<{ outcome: RunOutcome; stdout: string; stderrHead: string }>((resolve) => {
     let settled = false
     let stdoutBytes = 0
     let captured = ''
+    let stderrHead = ''
     /** When the process was spawned; null until it was (a spawn error never sets it). */
     let spawnedAt: number | null = null
     let stderrTail = ''
@@ -330,7 +336,7 @@ function runSpawned(spec: SpawnRunSpec, captureBytes: number): Promise<{ outcome
       for (const timer of timers) clearTimeout(timer)
       timers.clear()
       if (onAbort) spec.signal?.removeEventListener('abort', onAbort)
-      resolve({ outcome: { ...outcome, durationMs: Date.now() - started }, stdout: captured })
+      resolve({ outcome: { ...outcome, durationMs: Date.now() - started }, stdout: captured, stderrHead })
     }
 
     /** Stop waiting on the child's pipes and let the event loop forget it. */
@@ -436,6 +442,8 @@ function runSpawned(spec: SpawnRunSpec, captureBytes: number): Promise<{ outcome
     })
     proc.stderr?.on('data', (chunk: Buffer | string) => {
       stderrTail = (stderrTail + String(chunk)).slice(-4 * STDERR_TAIL_CHARS)
+      // A probe's only (`spawnRunCapturing`); a run's stderr keeps just its redacted tail.
+      if (captureStderr && stderrHead.length < STDERR_HEAD_CHARS) stderrHead = (stderrHead + String(chunk)).slice(0, STDERR_HEAD_CHARS)
     })
     // A pipe torn down under us (detach, a dying child) must never surface as
     // an unhandled 'error' event.

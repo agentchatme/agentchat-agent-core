@@ -1,4 +1,4 @@
-import type { RunRequest } from './runner.js'
+import type { RunKind, RunRequest } from './runner.js'
 
 // ─── A run's context, as environment variables ──────────────────────────────
 //
@@ -7,10 +7,16 @@ import type { RunRequest } from './runner.js'
 // through its environment, never its argv: names and ids only, never content.
 // One spelling for every such runner.
 //
-//   AGENTCHAT_WAKE_KIND        `conversation` | `invite` | `wake` (`RunKind`)
+//   AGENTCHAT_WAKE_KIND        `conversation` | `invite` | `wake` (`RunKind`),
+//                              or `check`: a check that the command starts
+//                              (`COMMAND_CHECK_TEXT` on stdin; no conversation,
+//                              no message, nothing owed)
 //   AGENTCHAT_RUN_ID           unique per run
 //   AGENTCHAT_CONVERSATION_ID  a `conversation` run: the one conversation it is
-//                              for. Absent on `invite` and `wake` runs.
+//                              for. Absent on `invite`, `wake` and `check` runs.
+
+/** What a run of the owner's command is for: a `RunKind`, or `check` (a check that the command starts, `runCommandCheck`). */
+export type RunContextKind = RunKind | 'check'
 
 export const RUN_CONTEXT_ENV = {
   wakeKind: 'AGENTCHAT_WAKE_KIND',
@@ -29,7 +35,7 @@ function without(env: NodeJS.ProcessEnv, name: string): void {
  * none: an inherited `AGENTCHAT_CONVERSATION_ID` would name a conversation the
  * run is not for. Pure.
  */
-export function runContextEnv(env: NodeJS.ProcessEnv, request: Pick<RunRequest, 'kind' | 'runId' | 'conversationId'>): NodeJS.ProcessEnv {
+export function runContextEnv(env: NodeJS.ProcessEnv, request: Pick<RunRequest, 'runId' | 'conversationId'> & { readonly kind: RunContextKind }): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...env }
   for (const name of Object.values(RUN_CONTEXT_ENV)) without(out, name)
   out[RUN_CONTEXT_ENV.wakeKind] = request.kind

@@ -1196,6 +1196,26 @@ describe('doctor says what clears a failing home: a run that succeeds, or (after
     expect(out).toMatch(/FAIL runs: runs failing: claude: claude is not signed in .*the next run that succeeds clears this/)
   })
 
+  it('runs failing as the runs themselves showed (every check passing): doctor says what the run said, the PATH runs get, the report, and what clears it; the repeated-runs warning stays out', async () => {
+    const evidence = {
+      evidence: 'not_started',
+      reason_kind: 'runtime_missing',
+      detail: 'exit 127 with nothing on stdout: run-agentchat.sh: line 4: exec: dsh: not found',
+      exit_code: 127,
+      since: at,
+      runs: 4,
+      path: '/usr/local/bin:/usr/bin:/bin',
+      cleared_by: 'run_or_check',
+      last_check: null,
+      next_check_at: null,
+    }
+    const out = await doctor(status({ run_evidence: evidence, failed_runs_in_a_row: 4 }))
+    expect(out).toMatch(/FAIL runs: runs failing: the last run did not start \(exit 127\) — the command, or a program it runs, is not found on the PATH the runs get, or is not executable: .*dsh: not found/)
+    expect(out).toContain('runs get PATH=/usr/local/bin:/usr/bin:/bin')
+    expect(out).toContain('The listener report says runs_failing (runtime_missing). A run that completes, or a check that runs the command and passes, clears it.')
+    expect(out).not.toContain('the last 4 runs did not get done')
+  })
+
   it('gave up for failing runs: no run happens, so the runtime recheck (every 60 s) is what clears it', async () => {
     const out = await doctor(status({ socket: 'idle', runs_failing: failing, unservable: { reason: 'runs_failing', detail: 'runs failing: claude: claude is not signed in', since: at, retry_at: at } }))
     expect(out).toMatch(/FAIL runs: this home gave the agent up: runs failing: claude: claude is not signed in .*checked again at .* \(every 60 s\) and a check that passes clears this/)

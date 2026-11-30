@@ -62,6 +62,7 @@ import {
   REPEATED_FAILED_CYCLES,
   describeCouldNotProcessCounts,
   describePausedConversations,
+  describeRunEvidence,
   failedCyclesInARow,
   formatIntegrationStatus,
   integrationStatusFresh,
@@ -1416,6 +1417,7 @@ export function createIdentityCommands(profile: HostProfile, options: IdentityCo
     // Runs failing for a runtime reason, as the daemon's own recheck found
     // (signed out, the binary gone, a flag an upgrade dropped).
     const runsFailing = integration?.runs_failing ?? null
+    const runEvidence = integration?.run_evidence ?? null
     const gaveUp = integration?.unservable ?? null
     if (gaveUp !== null) {
       checks.push({
@@ -1432,6 +1434,9 @@ export function createIdentityCommands(profile: HostProfile, options: IdentityCo
         verdict: 'FAIL',
         detail: `runs failing: ${runsFailing.reason} — since ${runsFailing.since}, ${runsFailing.runs_missed} run(s) missed (checked ${runsFailing.checked_at}); fix that, and the next run that succeeds clears this`,
       })
+    } else if (runEvidence !== null && integrationStatusFresh(integration)) {
+      // What the runs themselves showed, while every check may pass (a wrapper that execs a program the service's PATH lacks).
+      checks.push({ name: 'runs', verdict: 'FAIL', detail: describeRunEvidence(runEvidence).replace(/^runs failing \(seen in the runs\): /, 'runs failing: ') })
     }
     // Another daemon serves this agent from another identity home.
     const standby = integration?.standby ?? null
