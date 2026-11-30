@@ -198,6 +198,146 @@ function plan(opts: ServiceOpts): Plan {
   }
 }
 
+// ─── What the service's process starts with ─────────────────────────────────
+//
+// The service does not run from the installer's shell. Its process starts
+// with what the service manager gives it, then the definition's variables
+// (PATH among them, `stableServicePath`). No shell startup file runs, so a
+// variable the shell sets (an API key, a version manager's setup) is not
+// there, and a PATH entry the shell has only for now (an npx folder) is left
+// out. `serviceEnvironment` builds that environment from the same plan the
+// definition is written from, so a check can run a command the way the
+// service will before it is installed (`agentchat listen --run … --install`).
+//
+//   launchd (macOS)   a LaunchAgent starts with HOME, USER, LOGNAME, SHELL,
+//                     TMPDIR and SSH_AUTH_SOCK (seen on macOS 26 with a probe
+//                     agent: those and launchd's own XPC_* variables, no LANG)
+//   systemd (Linux)   the user manager's environment, as `systemctl --user
+//                     show-environment` prints it (the unit adds its own
+//                     INVOCATION_ID and the like); without an answer (no user
+//                     manager, AGENTCHAT_SERVICE_DRY_RUN) HOME, USER, LOGNAME,
+//                     SHELL, LANG and XDG_RUNTIME_DIR from this shell
+//   WSL               what WSL starts a command with: HOME, USER, LOGNAME,
+//                     SHELL, LANG and its WSL_* variables
+//   Windows           the sign-in session's environment, which the Startup
+//                     launcher inherits: this shell's, PATH replaced
+//
+// Where it is looser than the service: launchd's values are taken from this
+// shell (the same account's HOME and USER; an SSH_AUTH_SOCK forwarded into
+// this shell is not launchd's, and a `launchctl setenv` variable is not
+// seen); on Windows a variable set only in this shell cannot be told apart
+// from the sign-in environment (and the launcher started at install inherits
+// this shell, so such a variable lasts until the next sign-in). A check can
+// pass there and the service's runs still fail; the listener's run evidence
+// then says so.
+
+/** What a launchd LaunchAgent's process starts with, before the plist's own variables. */
+export const LAUNCHD_BASE_ENV: readonly string[] = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'SSH_AUTH_SOCK']
+/** A systemd user service's base when the user manager cannot be asked. */
+export const SYSTEMD_FALLBACK_BASE_ENV: readonly string[] = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'XDG_RUNTIME_DIR']
+/** What WSL starts the launcher's bash script with, before its exports. */
+export const WSL_BASE_ENV: readonly string[] = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'WSL_DISTRO_NAME', 'WSL_INTEROP', 'WSLENV']
+
+export interface ServiceEnvironment {
+  /** The environment the service's process starts with: the service manager's, then the definition's variables. */
+  readonly env: NodeJS.ProcessEnv
+  /** Where the service manager's part comes from, in words. */
+  readonly base: string
+  /** The variables the definition sets (PATH among them). */
+  readonly defined: Readonly<Record<string, string>>
+}
+
+/** `$'…'` C-style quoting as systemd prints a value with special characters; anything else as it is. */
+function systemdValue(raw: string): string {
+  if (!(raw.startsWith("$'") && raw.endsWith("'") && raw.length >= 3)) return raw
+  return raw.slice(2, -1).replace(/\\(x[0-9a-fA-F]{2}|[0-7]{1,3}|.)/g, (_m, esc: string) => {
+    if (esc.startsWith('x') && esc.length === 3) return String.fromCharCode(parseInt(esc.slice(1), 16))
+    if (/^[0-7]+$/.test(esc)) return String.fromCharCode(parseInt(esc, 8))
+    switch (esc) {
+      case 'n':
+        return '\n'
+      case 't':
+        return '\t'
+      case 'r':
+        return '\r'
+      case 'e':
+        return '\u001b'
+      default:
+        return esc
+    }
+  })
+}
+
+/** `systemctl --user show-environment` output, as variables. Lines that are not `NAME=value` are skipped. Exported for tests. */
+export function parseSystemdEnvironment(text: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
+    if (m !== null) out[m[1] as string] = systemdValue(m[2] as string)
+  }
+  return out
+}
+
+function pick(from: NodeJS.ProcessEnv, names: readonly string[]): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {}
+  for (const name of names) {
+    const value = from[name]
+    if (value !== undefined) out[name] = value
+  }
+  return out
+}
+
+/**
+ * The environment the service `opts` describes will start its process with
+ * (see above), from the same plan its definition is written from. `from` is
+ * the shell the install runs in: the source of what the service manager
+ * shares with it (HOME, USER …), never of anything else. The service
+ * manager is asked only on Linux, read-only, and not at all under
+ * AGENTCHAT_SERVICE_DRY_RUN. Throws what writing the definition would
+ * (an invalid value).
+ */
+export function serviceEnvironment(opts: ServiceOpts, from: NodeJS.ProcessEnv = process.env): ServiceEnvironment {
+  const p = plan(opts)
+  let base: NodeJS.ProcessEnv
+  let words: string
+  switch (serviceHostOs()) {
+    case 'darwin':
+      base = pick(from, LAUNCHD_BASE_ENV)
+      words = `launchd starts a LaunchAgent with ${LAUNCHD_BASE_ENV.join(', ')} and nothing else from your session`
+      break
+    case 'linux': {
+      const shown = registrationSkipped() ? null : run('systemctl', ['--user', 'show-environment'])
+      if (shown !== null && shown.ok) {
+        base = parseSystemdEnvironment(shown.out)
+        words = 'systemd starts a user service with its manager environment (`systemctl --user show-environment`)'
+      } else {
+        base = pick(from, SYSTEMD_FALLBACK_BASE_ENV)
+        words = `systemd starts a user service with its manager environment (taken here as ${SYSTEMD_FALLBACK_BASE_ENV.join(', ')}: it could not be asked)`
+      }
+      break
+    }
+    case 'wsl':
+      base = pick(from, WSL_BASE_ENV)
+      words = `WSL starts the service's script with ${WSL_BASE_ENV.join(', ')}`
+      break
+    case 'win32':
+      // The Startup launcher inherits the sign-in session's environment.
+      base = { ...from }
+      words = 'the Startup launcher inherits your Windows sign-in environment'
+      break
+    default:
+      base = { ...from }
+      words = 'this shell\'s environment (no service manager is known here)'
+  }
+  const env: NodeJS.ProcessEnv = { ...base }
+  for (const [key, value] of Object.entries(p.env)) {
+    // Windows names are case-insensitive: one PATH, never `Path` beside it.
+    for (const existing of Object.keys(env)) if (existing !== key && existing.toUpperCase() === key.toUpperCase()) delete env[existing]
+    env[key] = value
+  }
+  return { env, base: words, defined: { ...p.env } }
+}
+
 export type ServiceCommandRunner = (cmd: string, args: string[]) => { ok: boolean; out: string }
 
 function runReal(cmd: string, args: string[]): { ok: boolean; out: string } {

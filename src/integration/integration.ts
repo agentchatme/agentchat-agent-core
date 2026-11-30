@@ -11,10 +11,12 @@ import {
   type IntegrationCouldNotProcess,
   type IntegrationIdentityLine,
   type IntegrationLastRun,
+  type IntegrationRunEvidence,
   type IntegrationRunsFailing,
   type IntegrationStatus,
   type SocketState,
 } from './status.js'
+import { COMMAND_CHECK_DEADLINE_MS, runOutcomeReasonKind, type RunReasonKind } from './command-check.js'
 import { PausedConversations } from './could-not-process.js'
 import { blockedDetail, socketStateOf } from './socket-state.js'
 import { textsCachePath } from './texts.js'
@@ -85,6 +87,37 @@ import { RecheckSchedule, RUNS_FAILING_RECHECK_MS, type RecheckTimers } from './
 // run would: the start preflight first (no model call), then, when the
 // runtime check is what failed, that check once (one minimal model call),
 // never while a run is under way; passing, `ok`.
+//
+// And the runs' own outcomes, for every runner (the run evidence): a run
+// that did not start, or `FAILED_RUNS_REPORTED` runs in a row that did not
+// get done, put the report at `runs_failing` too, with a reason read from
+// the run (`runOutcomeReasonKind`: a command not found or not executable is
+// `runtime_missing`, anything else `other`), even while every check passes:
+// a check can pass while runs cannot start (the listener's own command
+// checks only its work folder; a wrapper script that execs a program the
+// service's PATH lacks passes every preflight). Only proof clears it: a run
+// that completes, or a check that runs the command and passes — the
+// runner's `checkCommand` (asked in the re-check above), else its
+// `checkRuntime`, and that one only for runs that started and failed: it
+// runs the runtime, not the runs' own flags, folder and tool config, so it
+// says nothing about a run that did not start. A preflight cannot, with one
+// exception for a runner whose preflight speaks for its runs (one without
+// `checkCommand`, the presets): a run that did not start, whose cause that
+// preflight then named (it failed), is cleared when it passes again. The
+// preflight's reason, then the runtime check's, come before the run
+// evidence's. `health()` and the hand-over do not change for it.
+//
+// Why a run that did not start is a listener-wide problem, never one
+// conversation's: what the runner gives a run differs between conversations
+// only in ids. Its prompt is the server's text (the served conversation-run
+// template with the conversation's id, the invite prompt, or the wake
+// instruction) and the pointer line; its argv, work folder and environment
+// are the runner's own; no message content is handed to it. The kit agrees:
+// it reports only a run that failed or timed out as could not process. (A
+// custom command that fetches its conversation itself and dies within the
+// not-started window, nothing on stdout, is counted the same way: from
+// outside it cannot be told from one that never started, and it clears at
+// the next run that completes.)
 
 const HEARTBEAT_MS = 30_000
 const STATUS_MS = 30_000
@@ -108,6 +141,19 @@ export const RUNTIME_RECHECK_MS = 5 * 60_000
 
 /** A runner's `preflight()` (a `--version`, an auth probe) past this counts as not ok. */
 export const PREFLIGHT_DEADLINE_MS = 60_000
+
+/**
+ * Runs in a row that did not get done (failed or timed out), with none
+ * completed and no check of the command passed since, that put the listener
+ * report at `runs_failing` (a run that did not start does at once). One is a
+ * hiccup — a provider blip, one conversation's content, a long task past its
+ * budget — and the kit's could-not-process is there for one conversation;
+ * three is a pattern. The same number `status` and `doctor` warn at
+ * (`REPEATED_FAILED_CYCLES`), so the report and the warning agree. With the
+ * server's re-wake ladder (+1 min, +5 min, …) one unanswered conversation
+ * reaches it about 6 minutes after its first failed run.
+ */
+export const FAILED_RUNS_REPORTED = 3
 
 /**
  * A runner's `checkRuntime()` (a minimal model call) past this counts as not
@@ -188,6 +234,8 @@ export interface IntegrationOptions {
   readonly conversationRuns?: boolean
   /** Injectable for tests; `RUNTIME_CHECK_DEADLINE_MS`. */
   readonly runtimeCheckDeadlineMs?: number
+  /** Injectable for tests; `COMMAND_CHECK_DEADLINE_MS`. */
+  readonly commandCheckDeadlineMs?: number
   /** Injectable for tests: how soon the served texts are fetched again after a fetch (the kit's 24 h). */
   readonly textsRefreshMs?: number
   /** Injectable for tests: the gaps of the re-check while the report says `runs_failing` (`RUNS_FAILING_RECHECK_MS`). */
@@ -223,6 +271,26 @@ const NO_PROCESSING_FAILURES: ProcessingFailureCounts = {
 
 /** Most of a failure line: enough to diagnose, bounded for the status file. */
 const CYCLE_FAILURE_CHARS = 240
+
+/** What the runs' own outcomes put the listener report at (`Integration.runEvidence`). */
+interface RunEvidence {
+  /** `not_started`: the newest run that did not get done did not start. `failed_in_a_row`: it started; runs in a row did not get done. */
+  readonly evidence: 'not_started' | 'failed_in_a_row'
+  readonly reasonKind: RunReasonKind
+  /** The newest such run's diagnostic, bounded. */
+  readonly detail: string | null
+  readonly exitCode: number | null
+  readonly since: string
+  readonly runs: number
+  /**
+   * The preflight failed while it stood (its words named the cause). For a
+   * runner whose preflight speaks for its runs (no `checkCommand`), that
+   * preflight passing again clears a run that did not start.
+   */
+  readonly preflightNamed: boolean
+  /** The last check of the command while it stood. */
+  readonly lastCheck: { readonly at: string; readonly ok: boolean; readonly detail: string | null } | null
+}
 
 /** The webhook wake's reason for a kit wake source (contract v1); null when the source names none. */
 function reasonOf(source: kit.WakeSource, frameReason: string | undefined): string | null {
@@ -334,6 +402,13 @@ export class Integration {
   private readonly failingRecheck: RecheckSchedule
   /** Stops the model call of a re-check under way: a run started, the kit asked its own check, or the failure ended (a stop aborts it through `recheckAbort`). */
   private failingRecheckCancel: AbortController | null = null
+  /** What the runs' own outcomes say (a run that did not start, runs that kept failing); null while they say nothing against the runtime. */
+  private runEvidence: RunEvidence | null = null
+  /** Runs that did not get done since the last proof (a run that completed, a check of the command that passed). */
+  private unprovenRuns = 0
+  private unprovenSince: string | null = null
+  /** When the newest of them ended: a check that started before it is no proof against it. */
+  private lastUnprovenAt = 0
 
   constructor(private readonly options: IntegrationOptions) {
     const { cfg, client } = options
@@ -541,6 +616,7 @@ export class Integration {
       workdir: this.options.cfg.workdir,
       standby: null,
       runs_failing: this.runsFailing,
+      run_evidence: this.runEvidenceStatus(),
       unservable: null,
       ...(this.options.statusExtra?.() ?? {}),
       socket: this.stopping ? 'closed' : this.socket,
@@ -695,9 +771,11 @@ export class Integration {
         `run ${outcome.state} ${subject}${outcome.detail ? `: ${outcome.detail}` : ''} — ${
           kind !== 'conversation'
             ? 'the cards stay on the tray; the next wake (or the server\'s re-wake) finds them'
-            : outcome.state === 'failed' && outcome.silent === true
-              ? 'its card stays on the tray; a silent failure counts as a timeout: it is reported (could not process) only once another conversation\'s run completes, and the server decides what follows'
-              : 'its card stays on the tray; if the runtime otherwise works, the failure is reported (could not process) and the server decides what follows'
+            : outcome.state === 'not_started'
+              ? 'its card stays on the tray; a run that did not start read no message, so it is never reported as this conversation\'s (could not process): the listener report says runs are failing, and the server\'s re-wake finds the card'
+              : outcome.state === 'failed' && outcome.silent === true
+                ? 'its card stays on the tray; a silent failure counts as a timeout: it is reported (could not process) only once another conversation\'s run completes, and the server decides what follows'
+                : 'its card stays on the tray; if the runtime otherwise works, the failure is reported (could not process) and the server decides what follows'
         }`,
       )
     }
@@ -776,6 +854,9 @@ export class Integration {
       const overtaken = !answer.ok && this.lastOkRunAt !== null && Date.parse(this.lastOkRunAt) >= startedAt
       if (!cut && !overtaken) {
         this.runtimeCheckFailing = !answer.ok
+        // It ran the runtime and it answered: proof against runs that started and failed before it
+        // started (never against a run that did not start: it does not run the runs' own flags).
+        if (answer.ok) this.provenByCheck(startedAt, 'the runtime check passed', 'runtime')
         this.reportListener()
       }
       return answer.ok ? { ok: true } : { ok: false, ...(answer.detail !== undefined ? { detail: answer.detail } : {}) }
@@ -824,18 +905,116 @@ export class Integration {
       // A run that completed is the best evidence the runtime works.
       this.recheckFailing = null
       this.runtimeCheckFailing = false
+      this.proven('a run completed')
       this.reportListener()
       return
     }
     this.failingSince ??= endedAt
     this.failingRuns += 1
     if (this.runsFailing !== null) this.runsFailing = { ...this.runsFailing, runs_missed: this.failingRuns }
+    this.noteRunEvidence(outcome, endedAt)
     const recheckMs = this.options.runtimeRecheckMs ?? RUNTIME_RECHECK_MS
     if (this.recheckInFlight === null && !this.stopping && (this.lastRecheckAt === 0 || Date.now() - this.lastRecheckAt >= recheckMs)) {
+      // The recheck reports when it has the preflight's words: one change, with the most specific reason.
       this.recheckInFlight = this.recheckRuntime().finally(() => {
         this.recheckInFlight = null
       })
+    } else if (this.runEvidence !== null) {
+      // No recheck now (one is under way, or ran within RUNTIME_RECHECK_MS): the run's own evidence is said at once.
+      this.reportListener()
     }
+  }
+
+  /**
+   * What a run that did not get done adds to the run evidence: a run that
+   * did not start sets it at once, `FAILED_RUNS_REPORTED` in a row with no
+   * proof since set it too, and while it stands every such run renews it
+   * (the newest run's reason and detail). A run the stop cut short says
+   * nothing.
+   */
+  private noteRunEvidence(outcome: RunOutcome, endedAt: string): void {
+    if (this.stopping) return
+    this.unprovenRuns += 1
+    this.unprovenSince ??= endedAt
+    this.lastUnprovenAt = Date.now()
+    const prior = this.runEvidence
+    const evidence: RunEvidence['evidence'] | null =
+      outcome.state === 'not_started' ? 'not_started' : prior !== null || this.unprovenRuns >= FAILED_RUNS_REPORTED ? 'failed_in_a_row' : null
+    if (evidence === null) return
+    const reasonKind = runOutcomeReasonKind(outcome)
+    this.runEvidence = {
+      evidence,
+      reasonKind,
+      detail: outcome.detail?.slice(0, CYCLE_FAILURE_CHARS) ?? null,
+      exitCode: outcome.exitCode,
+      since: this.unprovenSince,
+      runs: this.unprovenRuns,
+      // The preflight's latest word is a failure: it names this cause too.
+      preflightNamed: evidence === 'not_started' && this.recheckFailing !== null,
+      lastCheck: prior?.lastCheck ?? null,
+    }
+    if (prior === null || prior.evidence !== evidence || prior.reasonKind !== reasonKind) {
+      log.warn(
+        `runs failing (seen in the runs) — ${evidence === 'not_started' ? 'a run did not start' : `${this.unprovenRuns} run(s) in a row did not get done, none completed`}${
+          outcome.detail ? ` (${outcome.detail})` : ''
+        }; the listener report says runs_failing (${reasonKind}) until a run completes${this.commandProof(evidence) !== null ? ' or a check of the command passes' : ''}`,
+      )
+    }
+  }
+
+  /**
+   * The check that can clear this run evidence: the runner's `checkCommand`
+   * (one run of the command as its runs start it); else its `checkRuntime`,
+   * only for runs that started and failed — it runs the runtime, not the
+   * runs' own flags, folder and tool config, so it says nothing about a run
+   * that did not start (a flag an upgrade dropped). Null when none can: only
+   * a run that completes clears it.
+   */
+  private commandProof(evidence: RunEvidence['evidence']): 'command' | 'runtime' | null {
+    if (this.options.runner.checkCommand !== undefined) return 'command'
+    return this.options.runner.checkRuntime !== undefined && evidence === 'failed_in_a_row' ? 'runtime' : null
+  }
+
+  /** Proof the runtime works (a run completed, or a check that runs it passed): what the runs showed is over. */
+  private proven(why: string): void {
+    if (this.runEvidence !== null) log.info(`runs failing (seen in the runs) is over: ${why}`)
+    this.runEvidence = null
+    this.unprovenRuns = 0
+    this.unprovenSince = null
+  }
+
+  /**
+   * A check passed (`source`: which one): proof against the runs that ended
+   * before it started (a run that failed meanwhile is newer), when it is the
+   * check that can clear what they showed (`commandProof`). A runtime check
+   * is none for a runner that has `checkCommand`, and none against a run
+   * that did not start. Returns whether it proved.
+   */
+  private provenByCheck(startedAt: number, why: string, source: 'command' | 'runtime'): boolean {
+    if (startedAt < this.lastUnprovenAt) return false
+    if (this.runEvidence !== null && this.commandProof(this.runEvidence.evidence) !== source) return false
+    if (this.runEvidence === null && source === 'runtime' && this.options.runner.checkCommand !== undefined) return false
+    this.proven(why)
+    return true
+  }
+
+  /** The preflight failed: while it stands, a run that did not start is one whose cause it named. */
+  private preflightFailed(): void {
+    if (this.runEvidence !== null && this.runEvidence.evidence === 'not_started') this.runEvidence = { ...this.runEvidence, preflightNamed: true }
+  }
+
+  /**
+   * The preflight passed. It clears the run evidence only for a runner whose
+   * preflight speaks for its runs (no `checkCommand`), and only a run that
+   * did not start whose cause it named (it failed meanwhile): signed in
+   * again, the binary back. A preflight that passed all along says nothing
+   * about why runs do not start, and none says anything about runs that
+   * started and failed.
+   */
+  private preflightPassed(): void {
+    const e = this.runEvidence
+    if (e === null || this.options.runner.checkCommand !== undefined) return
+    if (e.evidence === 'not_started' && e.preflightNamed) this.proven(`${this.options.runner.name}'s preflight, which named the cause, passes again`)
   }
 
   /** The runner's start preflight (a `--version`, a sign-in probe; no model call), bounded, and stopped with the integration. */
@@ -858,6 +1037,7 @@ export class Integration {
       this.runsFailing = { reason, since: this.failingSince, runs_missed: this.failingRuns, checked_at: checkedAt }
       // The reason from the check's own words (signed out, missing, too old), not the line above.
       this.recheckFailing = listenerReasonKindOf(pre.detail ?? '')
+      this.preflightFailed()
     } else {
       if (this.runsFailing !== null) {
         // The runtime checks out again, but no run has succeeded yet.
@@ -867,24 +1047,26 @@ export class Integration {
           checked_at: checkedAt,
         }
       }
-      // Its own check passes: the report says `runs_failing` only while one fails.
+      // Its own check passes: the report says `runs_failing` from it only while one fails.
       this.recheckFailing = null
+      this.preflightPassed()
     }
     this.reportListener()
     this.writeStatus()
   }
 
-  /** Why the report says `runs_failing` now, or null when it does not. */
+  /** Why the report says `runs_failing` now, or null when it does not: the preflight's words first, then the runtime check, then the runs' own evidence. */
   private failingReason(): ListenerReasonKind | null {
-    return this.recheckFailing ?? (this.runtimeCheckFailing ? 'runtime_check_failed' : null)
+    return this.recheckFailing ?? (this.runtimeCheckFailing ? 'runtime_check_failed' : null) ?? this.runEvidence?.reasonKind ?? null
   }
 
   /**
    * What the listener report says now, from what this integration knows:
-   * `runs_failing` while the recheck after a failed run fails (its reason)
-   * or the runtime check after one fails (`runtime_check_failed`), else
-   * `ok` once connected; before the first hello nothing new is said. Nothing
-   * once stopping: a stop is the supervisor's to report, or not.
+   * `runs_failing` while the recheck after a failed run fails (its reason),
+   * the runtime check after one fails (`runtime_check_failed`), or the runs'
+   * own outcomes say so (the run evidence: its reason), else `ok` once
+   * connected; before the first hello nothing new is said. Nothing once
+   * stopping: a stop is the supervisor's to report, or not.
    *
    * `runs_failing` starts the re-check on a growing gap (a new episode: from
    * 30 minutes; one under way keeps its place when only the reason changes),
@@ -930,8 +1112,12 @@ export class Integration {
    * recheck after a failed run uses (no model call). Failing: `runs_failing`
    * stays, with the reason it gives now. Passing, what a preflight said is
    * over; when the runtime check is what failed, that check is asked once
-   * (one minimal model call on the person's own account). Passing: `ok`, and
-   * the schedule ends.
+   * (one minimal model call on the person's own account). Else, while the
+   * runs' own outcomes say runs fail, the check that runs the command is
+   * asked once (`checkCommand`: one run of the owner's command with the
+   * check text; else `checkRuntime`), since a passing preflight cannot clear
+   * them; a runtime with neither says so, and only a run that completes
+   * clears it. Passing: `ok`, and the schedule ends.
    *
    * Never while a run, another check or a wake cycle is under way: that one
    * says sooner, so this due time is skipped and the next one kept. A run
@@ -973,6 +1159,7 @@ export class Integration {
       const kind = listenerReasonKindOf(pre.detail ?? '')
       log.info(`listener report: runs_failing checked again — ${name}: ${pre.detail ?? 'its check failed'}; it stays (${kind}); ${next()}`)
       this.recheckFailing = kind
+      this.preflightFailed()
       if (this.runsFailing !== null) this.runsFailing = { ...this.runsFailing, reason: `${name}: ${pre.detail ?? 'its check failed'}`, checked_at: checkedAt }
       this.reportListener()
       this.writeStatus()
@@ -980,6 +1167,7 @@ export class Integration {
     }
     // What a preflight said is over (the recheck after a failed run does the same).
     this.recheckFailing = null
+    this.preflightPassed()
     if (this.runsFailing !== null) {
       this.runsFailing = { ...this.runsFailing, reason: `${name} checks out now, but runs still fail${this.lastRun?.detail ? ` (last: ${this.lastRun.detail})` : ''}`, checked_at: checkedAt }
     }
@@ -999,11 +1187,110 @@ export class Integration {
         if (cancel.signal.aborted && this.runtimeCheckFailing) log.info(`listener report: the runtime check was cut short (a run, or the kit's own check, started); runs_failing stays until that one says otherwise; ${next()}`)
         else if (this.runtimeCheckFailing) log.info(`listener report: runs_failing (runtime_check_failed) stays; ${next()}`)
       }
+    } else if (this.runEvidence !== null) {
+      await this.proveWhileFailing(next)
+      if (this.stopping) return
     } else {
       log.info(`listener report: runs_failing checked again — ${name} checks out`)
     }
     this.reportListener()
     this.writeStatus()
+  }
+
+  /**
+   * The re-check's step for the run evidence: the check that runs the
+   * command, once (`commandProof`). Passing clears it; failing keeps it
+   * (with the reason the check gives now); cut short by a run that started
+   * (or the kit's own check), it says nothing. Never while a run or a check
+   * is under way.
+   */
+  private async proveWhileFailing(next: () => string): Promise<void> {
+    const name = this.options.runner.name
+    if (this.runEvidence === null) return
+    const proof = this.commandProof(this.runEvidence.evidence)
+    const kind = (): string => this.runEvidence?.reasonKind ?? 'other'
+    if (proof === null) {
+      const why = this.options.runner.checkRuntime !== undefined ? `its runtime check does not run the runs' own flags, so it cannot speak for a run that did not start` : `${name} has no check that runs its command`
+      log.info(`listener report: runs_failing (${kind()}) stays: ${why}; only a run that completes clears it; ${next()}`)
+      return
+    }
+    if (this.busyForRecheck()) {
+      log.info(`listener report: runs_failing (${kind()}): the check of the command is not asked now — a run or a check is under way and says sooner; ${next()}`)
+      return
+    }
+    const cancel = new AbortController()
+    this.failingRecheckCancel = cancel
+    try {
+      if (proof === 'command') await this.runCommandCheck(cancel.signal)
+      else await this.runRuntimeCheck(cancel.signal)
+    } finally {
+      if (this.failingRecheckCancel === cancel) this.failingRecheckCancel = null
+    }
+    if (this.stopping || this.runEvidence === null) return
+    if (cancel.signal.aborted) log.info(`listener report: the check of the command was cut short (a run, or the kit's own check, started); runs_failing stays until that one says otherwise; ${next()}`)
+    else log.info(`listener report: runs_failing (${this.failingReason() ?? kind()}) stays: the check of the command did not pass; ${next()}`)
+  }
+
+  /**
+   * One run of the owner's command with the check text (`checkCommand`),
+   * bounded by `COMMAND_CHECK_DEADLINE_MS` and stopped with the integration
+   * or by `cancel`. A check cut short says nothing. Its output is the
+   * runner's to discard: only whether it passed, and a bounded diagnostic.
+   */
+  private async runCommandCheck(cancel: AbortSignal): Promise<void> {
+    const runner = this.options.runner
+    const check = runner.checkCommand
+    if (check === undefined || this.stopping || cancel.aborted) return
+    const deadlineMs = this.options.commandCheckDeadlineMs ?? COMMAND_CHECK_DEADLINE_MS
+    const controller = new AbortController()
+    const onStop = (): void => controller.abort()
+    this.recheckAbort.signal.addEventListener('abort', onStop, { once: true })
+    cancel.addEventListener('abort', onStop, { once: true })
+    const startedAt = Date.now()
+    try {
+      const answer = await withDeadline(check.call(runner, { signal: controller.signal }), deadlineMs, () => {
+        controller.abort()
+        return { ok: false, detail: `the command check did not answer within ${Math.round(deadlineMs / 1000)} s (stopped)` }
+      }).catch((err: unknown) => ({ ok: false, detail: `the command check threw: ${err instanceof Error ? err.message : String(err)}` }))
+      const took = `${Math.round((Date.now() - startedAt) / 1000)} s`
+      // Cut short (the stop, a run that started, the kit's own check): not a failed check.
+      if (this.stopping || (!answer.ok && cancel.aborted)) return
+      const lastCheck = { at: new Date().toISOString(), ok: answer.ok, detail: answer.detail?.slice(0, CYCLE_FAILURE_CHARS) ?? null }
+      if (answer.ok) {
+        log.info(`command check ok (${runner.name}: the command started and ended well, ${took}; output discarded)`)
+        // A run that failed while it was out is newer: it stands, and says the check passed.
+        if (!this.provenByCheck(startedAt, 'a check of the command passed', 'command') && this.runEvidence !== null) this.runEvidence = { ...this.runEvidence, lastCheck }
+        return
+      }
+      log.warn(`command check failed (${runner.name}, ${took}): ${answer.detail ?? 'no detail'} — the listener report stays runs_failing`)
+      if (this.runEvidence !== null) {
+        // The newest word on why: the check's (its words say when the command is not found).
+        const reasonKind: RunReasonKind = /not found on path/i.test(answer.detail ?? '') ? 'runtime_missing' : 'other'
+        this.runEvidence = { ...this.runEvidence, reasonKind, lastCheck }
+      }
+    } finally {
+      this.recheckAbort.signal.removeEventListener('abort', onStop)
+      cancel.removeEventListener('abort', onStop)
+    }
+  }
+
+  /** The run evidence as the status file keeps it; null while there is none. */
+  private runEvidenceStatus(): IntegrationRunEvidence | null {
+    const e = this.runEvidence
+    if (e === null) return null
+    const due = this.failingRecheck.nextAtMs
+    return {
+      evidence: e.evidence,
+      reason_kind: e.reasonKind,
+      detail: e.detail,
+      exit_code: e.exitCode,
+      since: e.since,
+      runs: e.runs,
+      path: process.env['PATH'] ?? null,
+      cleared_by: this.commandProof(e.evidence) !== null ? 'run_or_check' : 'run',
+      last_check: e.lastCheck,
+      next_check_at: due === null ? null : new Date(due).toISOString(),
+    }
   }
 
   /**

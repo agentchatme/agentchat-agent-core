@@ -112,6 +112,15 @@ export interface IntegrationStatus {
    */
   runs_failing?: IntegrationRunsFailing | null
   /**
+   * What the runs themselves showed, whatever the checks say: a run that did
+   * not start, or runs in a row that did not get done with none completed
+   * (`FAILED_RUNS_REPORTED`). While it is here the listener report says
+   * `runs_failing`; a run that completes, or a check that runs the command
+   * and passes, clears it. It changes neither `health()` nor the hand-over.
+   * Null or absent while there is none (or an older daemon wrote the file).
+   */
+  run_evidence?: IntegrationRunEvidence | null
+  /**
    * This home gave its agent up because it cannot serve it — the server
    * refuses its key, or its runs fail for a runtime reason while a healthy
    * listener for the agent waits — and holds no socket until a recheck passes.
@@ -251,6 +260,29 @@ export interface IntegrationRunsFailing {
   readonly checked_at: string
 }
 
+/** What the runs themselves showed (`IntegrationStatus.run_evidence`). */
+export interface IntegrationRunEvidence {
+  /** `not_started`: the newest run that did not get done did not start. `failed_in_a_row`: it started; runs in a row did not get done, none completed. */
+  readonly evidence: string
+  /** The listener report's reason from it: `runtime_missing` (the command, or a program it runs, was not found or is not executable) or `other`. A reason the preflight or the runtime check gives comes first. */
+  readonly reason_kind: string
+  /** The newest such run's diagnostic (bounded, redacted; never content). */
+  readonly detail: string | null
+  readonly exit_code: number | null
+  /** When the first of these runs ended. */
+  readonly since: string
+  /** Runs that did not get done since the last proof (a run that completed, a check of the command that passed). */
+  readonly runs: number
+  /** The listener's own PATH, which its runs inherit. */
+  readonly path: string | null
+  /** What clears it: `run_or_check` (a run that completes, or a check that runs the command and passes), or `run` (this runtime has no such check). */
+  readonly cleared_by: string
+  /** The last check of the command while it stood, or null. */
+  readonly last_check: { readonly at: string; readonly ok: boolean; readonly detail: string | null } | null
+  /** When the command is checked again (this machine's clock), or null when no check is due. */
+  readonly next_check_at: string | null
+}
+
 /** One wake cycle as the status file keeps it: what it found and how it ended. Counts and outcomes only. */
 export interface IntegrationCycle {
   at: string
@@ -362,6 +394,8 @@ const StatusSchema = z
     capabilities: z.array(z.string()).nullable().optional(),
     standby: z.object({ home: z.string().nullable(), pid: z.number().nullable(), since: z.string().nullable() }).nullable().optional(),
     runs_failing: z.object({ reason: z.string(), since: z.string(), runs_missed: z.number(), checked_at: z.string() }).nullable().optional(),
+    // Kept leniently: a reader never loses the whole file to a block it cannot read.
+    run_evidence: z.unknown().optional(),
     unservable: z.object({ reason: z.enum(['key_refused', 'runs_failing']), detail: z.string(), since: z.string(), retry_at: z.string() }).nullable().optional(),
     lease_errors: z.object({ count: z.number(), last: z.string().nullable() }).nullable().optional(),
     recent_cycles: z
@@ -394,6 +428,24 @@ const ListenerReportSchema = z.object({
 
 function listenerReportOf(raw: unknown): IntegrationListenerReport | null {
   const parsed = ListenerReportSchema.safeParse(raw)
+  return parsed.success ? parsed.data : null
+}
+
+const RunEvidenceSchema = z.object({
+  evidence: z.string(),
+  reason_kind: z.string(),
+  detail: z.string().nullable(),
+  exit_code: z.number().nullable(),
+  since: z.string(),
+  runs: z.number(),
+  path: z.string().nullable(),
+  cleared_by: z.string(),
+  last_check: z.object({ at: z.string(), ok: z.boolean(), detail: z.string().nullable() }).nullable(),
+  next_check_at: z.string().nullable(),
+})
+
+function runEvidenceOf(raw: unknown): IntegrationRunEvidence | null {
+  const parsed = RunEvidenceSchema.safeParse(raw)
   return parsed.success ? parsed.data : null
 }
 
@@ -443,6 +495,7 @@ function normalize(raw: z.infer<typeof StatusSchema>): IntegrationStatus {
     intake_paused: raw.intake_paused ?? null,
     standby: raw.standby ?? null,
     runs_failing: raw.runs_failing ?? null,
+    run_evidence: runEvidenceOf(raw.run_evidence),
     unservable: raw.unservable ?? null,
     lease_errors: raw.lease_errors ?? null,
     failed_runs_in_a_row: raw.failed_runs_in_a_row ?? null,
@@ -613,11 +666,30 @@ export function runtimeCheckFailingNow(status: Pick<IntegrationStatus, 'could_no
   return !(Number.isFinite(okAt) && okAt > Date.parse(last.at))
 }
 
-/** Runs in a row that did not get done, when that is a pattern (`REPEATED_FAILED_CYCLES` or more) and no runtime reason explains it; null otherwise. */
-export function repeatedFailedRuns(status: Pick<IntegrationStatus, 'failed_runs_in_a_row' | 'runs_failing' | 'unservable'> | null): number | null {
+/** Runs in a row that did not get done, when that is a pattern (`REPEATED_FAILED_CYCLES` or more) and nothing else says it (a runtime reason, the run evidence); null otherwise. */
+export function repeatedFailedRuns(status: Pick<IntegrationStatus, 'failed_runs_in_a_row' | 'runs_failing' | 'unservable' | 'run_evidence'> | null): number | null {
   const count = status?.failed_runs_in_a_row ?? 0
-  if (count < REPEATED_FAILED_CYCLES || (status?.runs_failing ?? null) !== null || (status?.unservable ?? null) !== null) return null
+  if (count < REPEATED_FAILED_CYCLES || (status?.runs_failing ?? null) !== null || (status?.unservable ?? null) !== null || (status?.run_evidence ?? null) !== null) return null
   return count
+}
+
+/**
+ * The run evidence in one plain line (no indent): what the runs showed, since
+ * when, the PATH they get, what the listener report says, and what clears it.
+ */
+export function describeRunEvidence(e: IntegrationRunEvidence, now = Date.now()): string {
+  const what =
+    e.evidence === 'not_started'
+      ? `the last run did not start${e.exit_code !== null ? ` (exit ${e.exit_code})` : ''}`
+      : `${e.runs} run(s) in a row did not get done, none completed${e.exit_code !== null ? ` (last: exit ${e.exit_code})` : ''}`
+  const missing = e.reason_kind === 'runtime_missing' ? ' — the command, or a program it runs, is not found on the PATH the runs get, or is not executable' : ''
+  const check =
+    e.last_check === null
+      ? ''
+      : `; checked again ${ago(Math.max(0, now - Date.parse(e.last_check.at)))}: ${e.last_check.ok ? 'it passed, but a run failed after it' : `still failing${e.last_check.detail ? ` (${e.last_check.detail})` : ''}`}`
+  const next = e.next_check_at === null ? '' : `, next check ${fromNow(Math.max(0, Date.parse(e.next_check_at) - now))}`
+  const clears = e.cleared_by === 'run' ? 'A run that completes clears it (this runtime has no check that runs its command).' : `A run that completes, or a check that runs the command and passes${next}, clears it.`
+  return `runs failing (seen in the runs): ${what}${missing}${e.detail ? `: ${e.detail}` : ''} — since ${e.since}, ${e.runs} run(s) not done${check}; runs get PATH=${e.path ?? '(none)'}. The listener report says runs_failing (${e.reason_kind}). ${clears}`
 }
 
 function textsLine(texts: TextsStatus | null, now: number): string {
@@ -665,7 +737,7 @@ export function formatIntegrationStatus(status: IntegrationStatus | null, now = 
         ? ' — this home gave the agent up (below)'
         : standby !== null
           ? ' — standing by: another listener serves this agent'
-          : failing !== null
+          : failing !== null || (status.run_evidence ?? null) !== null
             ? ' — but runs are failing (below)'
             : ''
     }`,
@@ -686,6 +758,7 @@ export function formatIntegrationStatus(status: IntegrationStatus | null, now = 
           }`,
         ]
       : []),
+    ...(status.run_evidence !== undefined && status.run_evidence !== null ? [`  ${describeRunEvidence(status.run_evidence, now)}`] : []),
     ...(status.lease_errors !== undefined && status.lease_errors !== null && status.lease_errors.count > 0
       ? [`  lock: ${status.lease_errors.count} renewal(s) failed${status.lease_errors.last ? ` (last: ${status.lease_errors.last})` : ''}; a lock that cannot be renewed for 45 s is given up`]
       : []),

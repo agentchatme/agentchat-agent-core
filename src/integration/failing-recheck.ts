@@ -57,6 +57,8 @@ export class RecheckSchedule {
   private step = 0
   private timer: RecheckTimerHandle | null = null
   private dueInMs: number | null = null
+  /** When the armed timer is due, on this machine's clock (for status); null while none is armed. */
+  private dueAtMs: number | null = null
   private running: Promise<void> | null = null
 
   constructor(private readonly options: RecheckScheduleOptions) {
@@ -74,6 +76,11 @@ export class RecheckSchedule {
   /** The gap the armed timer waits, or null while none is armed (no episode, or a re-check under way). */
   get nextInMs(): number | null {
     return this.dueInMs
+  }
+
+  /** When the armed timer is due (epoch ms, for status), or null while none is armed. */
+  get nextAtMs(): number | null {
+    return this.dueAtMs
   }
 
   /** The gap the next timer will wait (the one armed after a re-check under way ends). */
@@ -117,6 +124,7 @@ export class RecheckSchedule {
     const gap = this.upcomingGapMs()
     this.step += 1
     this.dueInMs = gap
+    this.dueAtMs = Date.now() + gap
     this.timer = this.timers.setTimeout(() => this.fire(), gap)
   }
 
@@ -124,11 +132,13 @@ export class RecheckSchedule {
     if (this.timer !== null) this.timers.clearTimeout(this.timer)
     this.timer = null
     this.dueInMs = null
+    this.dueAtMs = null
   }
 
   private fire(): void {
     this.timer = null
     this.dueInMs = null
+    this.dueAtMs = null
     if (!this.active) return
     const episode = this.episode
     const run = (async () => {

@@ -297,6 +297,17 @@ describe('the listener part of the verdict', () => {
     expect(judged({ listener: listener({ daemon: { kind: 'unservable', reason: 'runs_failing', detail: 'runs failing: x: x is not signed in' } }) }).needs_person).toBe(true)
   })
 
+  it('runs failing as the runs themselves showed (run_evidence): did not start or keep failing → doctor, never a guessed usage limit; a command not found → install it', () => {
+    const notStarted = judged({ listener: listener({ daemon: { kind: 'ready', runsFailing: { reason: "exit 1 with nothing on stdout: error: unknown option '--x'", since: 's', kind: 'other', fromRuns: { notStarted: true } }, runtimeCheckFailing: false } }) })
+    expect(notStarted).toMatchObject({ state: 'listener_failing', command: `${INV} doctor`, reason: 'runs_failing', needs_person: false })
+    expect(notStarted.next).toContain('is connected, but its runs do not start (exit 1 with nothing on stdout')
+    expect(notStarted.next).not.toContain('usage limit')
+    const keepFailing = judged({ listener: listener({ daemon: { kind: 'ready', runsFailing: { reason: 'exit 1: boom', since: 's', kind: 'other', fromRuns: { notStarted: false } }, runtimeCheckFailing: false } }) })
+    expect(keepFailing.next).toContain('its runs keep failing (exit 1: boom')
+    const missing = judged({ listener: listener({ daemon: { kind: 'ready', runsFailing: { reason: 'exit 127 with nothing on stdout: dsh: not found', since: 's', kind: 'runtime_missing', fromRuns: { notStarted: true } }, runtimeCheckFailing: false } }) })
+    expect(missing).toMatchObject({ state: 'listener_failing', reason: 'runtime_missing', needs_person: true })
+  })
+
   it('the runtime’s own words come first: signed out stays signed out even when the model check failed too', () => {
     const v = judged({ listener: listener({ daemon: { kind: 'ready', runsFailing: { reason: 'x: x is not signed in (run `x` once and sign in)', since: 's' }, runtimeCheckFailing: true } }) })
     expect(v.next).toContain('is not signed in for it')
@@ -407,6 +418,19 @@ describe('readListener', () => {
     writeIntegrationStatus(home, status())
     liveLease()
     expect(readListener(home, 'demo-agent')).toMatchObject({ wanted: true, installedVersion: '0.8.0', daemon: { kind: 'ready', runsFailing: null }, alive: true })
+  })
+
+  it('connected, but the runs themselves showed they fail (run_evidence): ready with runsFailing from the runs', () => {
+    signedIn()
+    markAlwaysOnWanted(home)
+    const evidence = { evidence: 'not_started', reason_kind: 'runtime_missing', detail: 'exit 127 with nothing on stdout: dsh: not found', exit_code: 127, since: '2026-11-30T19:30:46.743Z', runs: 1, path: '/usr/bin', cleared_by: 'run_or_check', last_check: null, next_check_at: null }
+    writeIntegrationStatus(home, status({ run_evidence: evidence }))
+    liveLease()
+    expect(readListener(home, 'demo-agent').daemon).toEqual({
+      kind: 'ready',
+      runsFailing: { reason: 'exit 127 with nothing on stdout: dsh: not found', since: '2026-11-30T19:30:46.743Z', kind: 'runtime_missing', fromRuns: { notStarted: true } },
+      runtimeCheckFailing: false,
+    })
   })
 
   it('a status for another handle, or one written before the key was saved, is not this key’s word', () => {

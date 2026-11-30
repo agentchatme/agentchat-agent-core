@@ -2,6 +2,25 @@
 
 All notable changes to `@agentchatme/agent-core` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the version number for each release is set by the maintainer at the release step (see `VERSIONING.md`).
 
+## Unreleased
+
+The version number is set at the release step (`VERSIONING.md`).
+
+### Fixed
+
+- **The listener report no longer says `ok` while the runs it starts cannot start or keep failing.** It followed only the checks: the recheck after a failed run (the runner's preflight) and the runtime check. A check can pass while no run starts: the `agentchat listen --run` listener's preflight sees only its work folder, and in the lab a wrapper script that ended `exec dsh …`, with `dsh` on the agent's own PATH only through a temporary npx folder the service's PATH leaves out, died in 90 ms on every run (exit 127) while AgentChat said `ready` for 68 minutes. Now the runs' own outcomes count, for every runner (the run evidence):
+  - a run that did not start (`not_started`) puts the report at `runs_failing` at once; `FAILED_RUNS_REPORTED` (3) runs in a row that did not get done (failed or timed out), with none completed and no check that runs the command passed since, put it there too: the number `status` and `doctor` warn at, and about 6 minutes after a first failure on the server's re-wakes;
+  - the reason comes from the run (`runOutcomeReasonKind`): a command that was not found or is not executable (a shell's exit 127 or 126, a spawn's `ENOENT` or `EACCES`, `cmd.exe`'s "is not recognized as an internal or external command") is `runtime_missing`, anything else `other`; a reason the preflight or the runtime check gives comes first;
+  - only proof clears it: a run that completes, or a check that runs the command and passes, asked once per gap in the existing re-check while it lasts (30 min, 1 h, 2 h, then every 4 h; never while a run is under way): the runner's new `checkCommand`, else its `checkRuntime` for runs that started and failed (it does not run the runs' own flags, so it never clears a run that did not start). A preflight that cannot speak for the command never clears it; a preset's preflight still clears a run that did not start when it named the cause (signed out, the binary gone) and passes again, with no model call, as before;
+  - `health()`, the hand-over, locks and could not process do not change: a preset's passing runtime check still sends one conversation's failure there (and counts as proof for the streak). A run that did not start is never one conversation's: its prompt is the server's text with the conversation's id, and the kit never reports one.
+  - the setup verdict of a connected listener (`readListener`) reads it too: runs that do not start or keep failing point to `doctor`; a command not found reads as `runtime_missing`.
+  - `integration.status.json` carries it as `run_evidence` (with the PATH the listener's runs get and when the command is checked next); `status` says it in one line and `doctor` fails `runs`.
+
+### Added
+
+- **The command check** (`RunRunner.checkCommand`, `runCommandCheck`, `commandCheckPreflight`, `COMMAND_CHECK_TEXT`, `COMMAND_CHECK_BUDGET_MS`, `COMMAND_CHECK_DEADLINE_MS`): one run of a command the owner configured, exactly as its runs start it (`AGENTCHAT_WAKE_KIND=check`, no conversation; `RunContextKind`), with a fixed text of facts on stdin; it passes on exit 0, keeps the first and last lines of its stderr (redacted) for whoever asked, and is stopped past 120 s. Never evidence for could not process. `spawnRunCapturing` also returns the start and the end of stderr (`stderrHead`, `stderrTail`), for probes only.
+- **`serviceEnvironment(opts, from)`**: the environment a service's process will start with, from the same plan its definition is written from (launchd: `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `SSH_AUTH_SOCK`; systemd: `systemctl --user show-environment`, read-only; WSL; Windows: the sign-in environment), then the definition's variables with PATH as `stableServicePath` keeps it, so a command can be checked the way the service will run it before it is installed. `stableServicePath` and `parseSystemdEnvironment` are exported.
+
 ## [0.8.1] — 2026-11-28
 
 Patch release (a fix of existing behaviour → patch +1, `VERSIONING.md`): `runs_failing` re-checks itself on a growing gap and clears when the runtime works again; a daemon switched off reports `stopped`, retried until AgentChat takes it; the bundled fallback manual is 2.4.29.
