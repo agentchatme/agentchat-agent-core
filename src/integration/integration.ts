@@ -96,23 +96,28 @@ import { RecheckSchedule, RUNS_FAILING_RECHECK_MS, type RecheckTimers } from './
 // a check can pass while runs cannot start (the listener's own command
 // checks only its work folder; a wrapper script that execs a program the
 // service's PATH lacks passes every preflight). Only proof clears it: a run
-// that completes, or a check that runs the command and passes (the runner's
-// `checkCommand`, else its `checkRuntime`; asked in the re-check above). A
-// preflight cannot, with one exception for a runner whose preflight speaks
-// for its runs (one without `checkCommand`, the presets): a run that did not
-// start, whose cause that preflight then named (it failed), is cleared when
-// it passes again. The preflight's reason, then the runtime check's, come
-// before the run evidence's. `health()` and the hand-over do not change for
-// it.
+// that completes, or a check that runs the command and passes — the
+// runner's `checkCommand` (asked in the re-check above), else its
+// `checkRuntime`, and that one only for runs that started and failed: it
+// runs the runtime, not the runs' own flags, folder and tool config, so it
+// says nothing about a run that did not start. A preflight cannot, with one
+// exception for a runner whose preflight speaks for its runs (one without
+// `checkCommand`, the presets): a run that did not start, whose cause that
+// preflight then named (it failed), is cleared when it passes again. The
+// preflight's reason, then the runtime check's, come before the run
+// evidence's. `health()` and the hand-over do not change for it.
 //
-// Why a run that did not start is never one conversation's problem: what a
-// run is given differs between conversations only in ids. Its prompt is the
-// server's text (the served conversation-run template with the
-// conversation's id, the invite prompt, or the wake instruction) and the
-// pointer line; its argv, work folder and environment are the runner's own;
-// no message content reaches it. A run that quits at once with nothing on
-// stdout (`not_started`) never got to read a message, and the kit never
-// reports one as could not process (only a run that failed or timed out).
+// Why a run that did not start is a listener-wide problem, never one
+// conversation's: what the runner gives a run differs between conversations
+// only in ids. Its prompt is the server's text (the served conversation-run
+// template with the conversation's id, the invite prompt, or the wake
+// instruction) and the pointer line; its argv, work folder and environment
+// are the runner's own; no message content is handed to it. The kit agrees:
+// it reports only a run that failed or timed out as could not process. (A
+// custom command that fetches its conversation itself and dies within the
+// not-started window, nothing on stdout, is counted the same way: from
+// outside it cannot be told from one that never started, and it clears at
+// the next run that completes.)
 
 const HEARTBEAT_MS = 30_000
 const STATUS_MS = 30_000
@@ -849,8 +854,9 @@ export class Integration {
       const overtaken = !answer.ok && this.lastOkRunAt !== null && Date.parse(this.lastOkRunAt) >= startedAt
       if (!cut && !overtaken) {
         this.runtimeCheckFailing = !answer.ok
-        // It ran the runtime and it answered: proof against what the runs showed before it started.
-        if (answer.ok) this.provenByCheck(startedAt, 'the runtime check passed')
+        // It ran the runtime and it answered: proof against runs that started and failed before it
+        // started (never against a run that did not start: it does not run the runs' own flags).
+        if (answer.ok) this.provenByCheck(startedAt, 'the runtime check passed', 'runtime')
         this.reportListener()
       }
       return answer.ok ? { ok: true } : { ok: false, ...(answer.detail !== undefined ? { detail: answer.detail } : {}) }
@@ -951,15 +957,22 @@ export class Integration {
       log.warn(
         `runs failing (seen in the runs) — ${evidence === 'not_started' ? 'a run did not start' : `${this.unprovenRuns} run(s) in a row did not get done, none completed`}${
           outcome.detail ? ` (${outcome.detail})` : ''
-        }; the listener report says runs_failing (${reasonKind}) until a run completes${this.commandProof() !== null ? ' or a check of the command passes' : ''}`,
+        }; the listener report says runs_failing (${reasonKind}) until a run completes${this.commandProof(evidence) !== null ? ' or a check of the command passes' : ''}`,
       )
     }
   }
 
-  /** The check that runs the command, for the run evidence: the runner's `checkCommand`, else its `checkRuntime`; null when it has neither. */
-  private commandProof(): 'command' | 'runtime' | null {
+  /**
+   * The check that can clear this run evidence: the runner's `checkCommand`
+   * (one run of the command as its runs start it); else its `checkRuntime`,
+   * only for runs that started and failed — it runs the runtime, not the
+   * runs' own flags, folder and tool config, so it says nothing about a run
+   * that did not start (a flag an upgrade dropped). Null when none can: only
+   * a run that completes clears it.
+   */
+  private commandProof(evidence: RunEvidence['evidence']): 'command' | 'runtime' | null {
     if (this.options.runner.checkCommand !== undefined) return 'command'
-    return this.options.runner.checkRuntime !== undefined ? 'runtime' : null
+    return this.options.runner.checkRuntime !== undefined && evidence === 'failed_in_a_row' ? 'runtime' : null
   }
 
   /** Proof the runtime works (a run completed, or a check that runs it passed): what the runs showed is over. */
@@ -970,9 +983,17 @@ export class Integration {
     this.unprovenSince = null
   }
 
-  /** A check that ran the command passed: proof against the runs that ended before it started; a run that failed meanwhile is newer. Returns whether it proved. */
-  private provenByCheck(startedAt: number, why: string): boolean {
+  /**
+   * A check passed (`source`: which one): proof against the runs that ended
+   * before it started (a run that failed meanwhile is newer), when it is the
+   * check that can clear what they showed (`commandProof`). A runtime check
+   * is none for a runner that has `checkCommand`, and none against a run
+   * that did not start. Returns whether it proved.
+   */
+  private provenByCheck(startedAt: number, why: string, source: 'command' | 'runtime'): boolean {
     if (startedAt < this.lastUnprovenAt) return false
+    if (this.runEvidence !== null && this.commandProof(this.runEvidence.evidence) !== source) return false
+    if (this.runEvidence === null && source === 'runtime' && this.options.runner.checkCommand !== undefined) return false
     this.proven(why)
     return true
   }
@@ -1185,10 +1206,12 @@ export class Integration {
    */
   private async proveWhileFailing(next: () => string): Promise<void> {
     const name = this.options.runner.name
-    const proof = this.commandProof()
+    if (this.runEvidence === null) return
+    const proof = this.commandProof(this.runEvidence.evidence)
     const kind = (): string => this.runEvidence?.reasonKind ?? 'other'
     if (proof === null) {
-      log.info(`listener report: runs_failing (${kind()}) stays: ${name} has no check that runs its command, so only a run that completes clears it; ${next()}`)
+      const why = this.options.runner.checkRuntime !== undefined ? `its runtime check does not run the runs' own flags, so it cannot speak for a run that did not start` : `${name} has no check that runs its command`
+      log.info(`listener report: runs_failing (${kind()}) stays: ${why}; only a run that completes clears it; ${next()}`)
       return
     }
     if (this.busyForRecheck()) {
@@ -1236,7 +1259,7 @@ export class Integration {
       if (answer.ok) {
         log.info(`command check ok (${runner.name}: the command started and ended well, ${took}; output discarded)`)
         // A run that failed while it was out is newer: it stands, and says the check passed.
-        if (!this.provenByCheck(startedAt, 'a check of the command passed') && this.runEvidence !== null) this.runEvidence = { ...this.runEvidence, lastCheck }
+        if (!this.provenByCheck(startedAt, 'a check of the command passed', 'command') && this.runEvidence !== null) this.runEvidence = { ...this.runEvidence, lastCheck }
         return
       }
       log.warn(`command check failed (${runner.name}, ${took}): ${answer.detail ?? 'no detail'} — the listener report stays runs_failing`)
@@ -1264,7 +1287,7 @@ export class Integration {
       since: e.since,
       runs: e.runs,
       path: process.env['PATH'] ?? null,
-      cleared_by: this.commandProof() !== null ? 'run_or_check' : 'run',
+      cleared_by: this.commandProof(e.evidence) !== null ? 'run_or_check' : 'run',
       last_check: e.lastCheck,
       next_check_at: due === null ? null : new Date(due).toISOString(),
     }

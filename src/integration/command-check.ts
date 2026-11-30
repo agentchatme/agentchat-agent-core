@@ -56,8 +56,10 @@ export function runOutcomeReasonKind(outcome: Pick<RunOutcome, 'state' | 'exitCo
   // A POSIX shell: 127 not found, 126 found but not executable (a bad interpreter line included).
   if (outcome.exitCode === 127 || outcome.exitCode === 126) return 'runtime_missing'
   const detail = outcome.detail ?? ''
-  // The spawn itself failed (no shell: a binary that is not there, or not executable).
-  if (outcome.exitCode === null && /\b(ENOENT|EACCES)\b/.test(detail)) return 'runtime_missing'
+  // The spawn itself failed (no shell: a binary that is not there, or not
+  // executable) — but not the shell: /bin/sh or cmd.exe is always there, and
+  // a spawn of it that fails with ENOENT is a work folder that is gone.
+  if (outcome.exitCode === null && /\bspawn\b[^\n]*\b(ENOENT|EACCES)\b/.test(detail) && !/\bspawn (\/bin\/sh|\S*cmd\.exe)\b/i.test(detail)) return 'runtime_missing'
   // Windows cmd.exe exits 1 for a command it cannot find; its words tell it apart.
   if (/is not recognized as an internal or external command/i.test(detail)) return 'runtime_missing'
   return 'other'
@@ -97,7 +99,7 @@ export interface CommandCheck {
 
 /** Run the command once with the check text. Never throws. */
 export async function runCommandCheck(spec: CommandCheckSpec): Promise<CommandCheck> {
-  const { outcome, stderrHead } = await spawnRunCapturing(
+  const { outcome, stderrHead, stderrTail } = await spawnRunCapturing(
     {
       command: spec.command,
       args: spec.args ?? [],
@@ -111,12 +113,19 @@ export async function runCommandCheck(spec: CommandCheckSpec): Promise<CommandCh
     },
     0,
   )
-  const lines = stderrHead
-    .split(/\r?\n/)
-    .map((line) => redactDiagnostic(line, STDERR_LINE_CHARS))
-    .filter((line) => line.length > 0)
-  const first = lines[0] ?? null
-  const last = lines.length > 1 ? (lines[lines.length - 1] ?? null) : null
+  const linesOf = (text: string): string[] =>
+    text
+      .split(/\r?\n/)
+      .map((line) => redactDiagnostic(line, STDERR_LINE_CHARS))
+      .filter((line) => line.length > 0)
+  // The first line from the start, the last from the end: a long traceback's
+  // last line (the error itself) is past the start's bound.
+  const head = linesOf(stderrHead)
+  const tail = linesOf(stderrTail)
+  const first = head[0] ?? null
+  // The tail's first line may be cut mid-line; its last one is whole. One line only: no second.
+  const lastLine = tail[tail.length - 1] ?? null
+  const last = lastLine !== null && lastLine !== first ? lastLine : null
   const ok = outcome.state === 'ok'
   return {
     ok,

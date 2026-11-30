@@ -154,9 +154,10 @@ export interface RunRunner {
    * reported only once another run completes after it (`other_run_completed`
    * evidence) within the kit's window, and never when every run fails.
    *
-   * It also proves the command for the listener report: one that passes
-   * clears the `runs_failing` that the runs themselves put it at (a run that
-   * did not start, runs that kept failing), unless the runner has
+   * It also proves the runtime for the listener report: one that passes
+   * clears the `runs_failing` that runs which started and kept failing put
+   * it at — never one from a run that did not start, since it does not run
+   * the runs' own flags, folder and tool config — unless the runner has
    * `checkCommand`, which the engine asks for that instead.
    */
   checkRuntime?(options?: RunPreflightOptions): Promise<RunPreflight>

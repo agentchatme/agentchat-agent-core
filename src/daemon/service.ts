@@ -220,8 +220,16 @@ function plan(opts: ServiceOpts): Plan {
 //   WSL               what WSL starts a command with: HOME, USER, LOGNAME,
 //                     SHELL, LANG and its WSL_* variables
 //   Windows           the sign-in session's environment, which the Startup
-//                     launcher inherits: this shell's (a variable set only in
-//                     this shell cannot be told apart), PATH replaced
+//                     launcher inherits: this shell's, PATH replaced
+//
+// Where it is looser than the service: launchd's values are taken from this
+// shell (the same account's HOME and USER; an SSH_AUTH_SOCK forwarded into
+// this shell is not launchd's, and a `launchctl setenv` variable is not
+// seen); on Windows a variable set only in this shell cannot be told apart
+// from the sign-in environment (and the launcher started at install inherits
+// this shell, so such a variable lasts until the next sign-in). A check can
+// pass there and the service's runs still fail; the listener's run evidence
+// then says so.
 
 /** What a launchd LaunchAgent's process starts with, before the plist's own variables. */
 export const LAUNCHD_BASE_ENV: readonly string[] = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'SSH_AUTH_SOCK']

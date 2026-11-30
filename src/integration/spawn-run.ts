@@ -288,25 +288,26 @@ export function spawnRun(spec: SpawnRunSpec): Promise<RunOutcome> {
 }
 
 /**
- * `spawnRun`, keeping the first `maxBytes` of stdout and the start of stderr
- * (`stderrHead`, its first `STDERR_HEAD_CHARS`, unredacted: the caller
- * redacts what it shows). ONLY for a probe whose input is a fixed text of
+ * `spawnRun`, keeping the first `maxBytes` of stdout, and stderr's start
+ * (`stderrHead`, its first `STDERR_HEAD_CHARS`) and end (`stderrTail`, the
+ * tail a run's detail is made from), both unredacted: the caller redacts
+ * what it shows. ONLY for a probe whose input is a fixed text of
  * ours (a runtime check, a command check: no peer content) and whose answer
  * must be read to be judged or explained; a run started for a peer's message
  * never goes through here. The caller reads it and drops it; stdout is never
  * logged.
  */
-export function spawnRunCapturing(spec: SpawnRunSpec, maxBytes: number): Promise<{ outcome: RunOutcome; stdout: string; stderrHead: string }> {
+export function spawnRunCapturing(spec: SpawnRunSpec, maxBytes: number): Promise<{ outcome: RunOutcome; stdout: string; stderrHead: string; stderrTail: string }> {
   return runSpawned(spec, Math.max(0, Math.floor(maxBytes)), true)
 }
 
-function runSpawned(spec: SpawnRunSpec, captureBytes: number, captureStderr: boolean): Promise<{ outcome: RunOutcome; stdout: string; stderrHead: string }> {
+function runSpawned(spec: SpawnRunSpec, captureBytes: number, captureStderr: boolean): Promise<{ outcome: RunOutcome; stdout: string; stderrHead: string; stderrTail: string }> {
   const started = Date.now()
   const graceMs = spec.graceMs ?? DEFAULT_GRACE_MS
   const drainMs = spec.drainMs ?? DEFAULT_DRAIN_MS
   const abandonMs = spec.abandonMs ?? DEFAULT_ABANDON_MS
   const notStartedWithinMs = spec.notStartedWithinMs ?? NOT_STARTED_WITHIN_MS
-  return new Promise<{ outcome: RunOutcome; stdout: string; stderrHead: string }>((resolve) => {
+  return new Promise<{ outcome: RunOutcome; stdout: string; stderrHead: string; stderrTail: string }>((resolve) => {
     let settled = false
     let stdoutBytes = 0
     let captured = ''
@@ -336,7 +337,7 @@ function runSpawned(spec: SpawnRunSpec, captureBytes: number, captureStderr: boo
       for (const timer of timers) clearTimeout(timer)
       timers.clear()
       if (onAbort) spec.signal?.removeEventListener('abort', onAbort)
-      resolve({ outcome: { ...outcome, durationMs: Date.now() - started }, stdout: captured, stderrHead })
+      resolve({ outcome: { ...outcome, durationMs: Date.now() - started }, stdout: captured, stderrHead, stderrTail: captureStderr ? stderrTail : '' })
     }
 
     /** Stop waiting on the child's pipes and let the event loop forget it. */

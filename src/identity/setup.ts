@@ -218,7 +218,16 @@ export type DaemonWord =
   | { readonly kind: 'none' }
   /** Installed with the integration switched off (`AGENTCHAT_INTEGRATION=off`): no socket, no run. */
   | { readonly kind: 'off' }
-  | { readonly kind: 'ready'; readonly runsFailing: { readonly reason: string; readonly since: string } | null; readonly runtimeCheckFailing: boolean }
+  | {
+      readonly kind: 'ready'
+      /**
+       * Runs failing: the runtime's own check says why (`runs_failing`), or
+       * the runs themselves showed it (`run_evidence`: `fromRuns`, with the
+       * reason they gave and whether the last one did not start).
+       */
+      readonly runsFailing: { readonly reason: string; readonly since: string; readonly kind?: ListenerReasonKind; readonly fromRuns?: { readonly notStarted: boolean } } | null
+      readonly runtimeCheckFailing: boolean
+    }
   | { readonly kind: 'standby'; readonly home: string | null; readonly pid: number | null }
   | { readonly kind: 'unservable'; readonly reason: 'key_refused' | 'runs_failing'; readonly detail: string }
   /** It could not start: the runtime is not ready, the server could not be asked, … (`last_error`). */
@@ -303,7 +312,19 @@ export function readListener(home: string, handle: string | null, options: ReadL
       // old "ready", or one whose process is gone, is a daemon that stopped.
       if (fresh && alive) {
         const failing = status.runs_failing ?? null
-        daemon = { kind: 'ready', runsFailing: failing === null ? null : { reason: failing.reason, since: failing.since }, runtimeCheckFailing: runtimeCheckFailingNow(status) }
+        const seen = status.run_evidence ?? null
+        const runsFailing =
+          failing !== null
+            ? { reason: failing.reason, since: failing.since }
+            : seen !== null
+              ? {
+                  reason: seen.detail ?? (seen.evidence === 'not_started' ? 'a run did not start' : `${seen.runs} runs in a row did not get done`),
+                  since: seen.since,
+                  kind: seen.reason_kind === 'runtime_missing' ? ('runtime_missing' as const) : ('other' as const),
+                  fromRuns: { notStarted: seen.evidence === 'not_started' },
+                }
+              : null
+        daemon = { kind: 'ready', runsFailing, runtimeCheckFailing: runtimeCheckFailingNow(status) }
       }
     } else if (status.socket === 'blocked') daemon = { kind: 'blocked', detail: status.last_error }
     else if (status.socket === 'idle' && status.last_error !== null) daemon = { kind: 'start_failure', detail: status.last_error }
@@ -563,8 +584,18 @@ function listenerVerdict(i: SetupInputs, r: ListenerReading, who: string, reach:
   switch (d.kind) {
     case 'ready': {
       if (d.runsFailing !== null) {
+        const fromRuns = d.runsFailing.fromRuns
+        if (fromRuns !== undefined && d.runsFailing.kind !== 'runtime_missing' && !d.runtimeCheckFailing) {
+          // What the runs showed, no check explaining it: not a usage limit to guess at; doctor checks the command.
+          const doctor = `${i.invocation} doctor`
+          return verdict(
+            'listener_failing',
+            `the listener for ${who} is connected, but its runs ${fromRuns.notStarted ? 'do not start' : 'keep failing'} (${d.runsFailing.reason}; since ${d.runsFailing.since}). Run \`${doctor}\` and follow what it says.`,
+            { command: doctor, detail: d.runsFailing.reason, reason: 'runs_failing' },
+          )
+        }
         // The runtime's own words first (signed out, missing, too old); a failed model check only explains what they do not.
-        const kind = listenerReasonKindOf(d.runsFailing.reason)
+        const kind = d.runsFailing.kind ?? listenerReasonKindOf(d.runsFailing.reason)
         return failing(i, who, kind === 'other' && d.runtimeCheckFailing ? 'runtime_check_failed' : kind, d.runsFailing.reason, true, d.runsFailing.since, 'runs_failing')
       }
       const server = serverSays(i, who, reach)

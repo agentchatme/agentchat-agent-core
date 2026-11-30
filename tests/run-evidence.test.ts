@@ -155,10 +155,10 @@ class Runner implements RunRunner {
   private heldCheck: ((answer: RunPreflight) => void) | null = null
   readonly checkCommand?: (options?: RunPreflightOptions) => Promise<RunPreflight>
   readonly checkRuntime?: (options?: RunPreflightOptions) => Promise<RunPreflight>
-  constructor(readonly kind: 'command' | 'preset' | 'none') {
-    this.name = kind === 'command' ? 'command' : kind === 'preset' ? 'claude' : 'forward'
-    if (kind === 'command') this.checkCommand = (options) => this.answer('command', options)
-    if (kind === 'preset') this.checkRuntime = (options) => this.answer('runtime', options)
+  constructor(readonly kind: 'command' | 'preset' | 'none' | 'both') {
+    this.name = kind === 'command' ? 'command' : kind === 'preset' ? 'claude' : kind === 'both' ? 'both' : 'forward'
+    if (kind === 'command' || kind === 'both') this.checkCommand = (options) => this.answer('command', options)
+    if (kind === 'preset' || kind === 'both') this.checkRuntime = (options) => this.answer('runtime', options)
   }
   private answer(which: 'command' | 'runtime', options: RunPreflightOptions = {}): Promise<RunPreflight> {
     if (which === 'command') this.commandChecks += 1
@@ -222,6 +222,9 @@ describe('runOutcomeReasonKind: a command not found or not executable is runtime
     ["Windows cmd.exe: exit 1, 'is not recognized'", { state: 'not_started', exitCode: 1, durationMs: 30, detail: "exit 1 with nothing on stdout: 'dsh' is not recognized as an internal or external command, operable program or batch file." }, 'runtime_missing'],
     ['exit 1 at once (a missing module, signed out)', { state: 'not_started', exitCode: 1, durationMs: 40, detail: 'exit 1 with nothing on stdout: ModuleNotFoundError: No module named openai' }, 'other'],
     ['exit 127 after it started (it ran, then failed)', { state: 'failed', exitCode: 127, durationMs: 9_000, detail: 'exit 127' }, 'other'],
+    ['a work folder that is gone: the shell itself cannot be spawned (POSIX)', { state: 'not_started', exitCode: null, durationMs: 1, detail: 'Error: spawn /bin/sh ENOENT' }, 'other'],
+    ['a work folder that is gone (Windows)', { state: 'not_started', exitCode: null, durationMs: 1, detail: 'Error: spawn C:\\WINDOWS\\system32\\cmd.exe ENOENT' }, 'other'],
+    ['forward: nothing answered (EACCES is the network\'s, not a command\'s)', { state: 'not_started', exitCode: null, durationMs: 3, detail: 'nothing answered at http://localhost:8787/wake (EACCES)' }, 'other'],
     ['a failed run', FAILED_RUN, 'other'],
     ['a timed-out run', { state: 'timed_out', exitCode: null, durationMs: 600_000, detail: 'run exceeded its 600 s budget and was killed' }, 'other'],
   ] as const)('%s → %s', (_what, outcome, kind) => {
@@ -276,6 +279,14 @@ describe('runCommandCheck: one run of the command as a run starts it, with the c
     expect(check.stderrLastLine).toMatch(/^KeyError: api_key=\[redacted\]/)
     expect(JSON.stringify(check)).not.toContain('sk-abcdefghijklmnop')
     expect(listenerReasonKindOf(commandCheckPreflight(check).detail ?? '')).toBe('other')
+  })
+
+  it('a long traceback: the last stderr line is the error itself, from the end of stderr', async () => {
+    const frames = Array.from({ length: 60 }, (_, n) => `  File "/very/long/path/to/site-packages/agent/module_${n}.py", line ${n}, in handler`).join('\\n')
+    const file = script(`process.stderr.write('Traceback (most recent call last):\\n${frames}\\nKeyError: OPENAI_API_KEY\\n');process.exit(1)`)
+    const check = await runCommandCheck({ command: `${node} ${JSON.stringify(file)}`, shell: true, cwd: sandbox, env: { ...process.env } })
+    expect(check.stderrFirstLine).toBe('Traceback (most recent call last):')
+    expect(check.stderrLastLine).toBe('KeyError: OPENAI_API_KEY')
   })
 
   it('a check that hangs is stopped at its budget (it started): timed_out, not ok', async () => {
@@ -513,18 +524,36 @@ describe('the runs\' own outcomes put the listener report at runs_failing, for e
     expect(sink.now).toBe('ok')
   }, 20_000)
 
-  it('a preset whose run did not start while its preflight passes all along (a flag an upgrade dropped): runs_failing (other) until its runtime check passes in the re-check', async () => {
+  it('a preset whose run did not start while its preflight passes all along (a flag an upgrade dropped): runs_failing (other) until a run completes — its runtime check runs none of the runs\' flags, so it is never asked for it and could not clear it', async () => {
     const runner = new Runner('preset')
     runner.outcome = { state: 'not_started', exitCode: 1, durationMs: 50, detail: "exit 1 with nothing on stdout: error: unknown option '--permission-prompts'" }
+    runner.runtime = { ok: true }
     const { i, sink, timers } = await connected(runner)
     await oneRun(i, runner, 'm1')
     expect(sink.now).toBe('runs_failing/other')
+    expect(i.snapshot().run_evidence?.cleared_by).toBe('run')
     expect(runner.runtimeChecks).toBe(0) // the kit never asks after a run that did not start
+    expect(await timers.advance(30 * MIN, settled(i))).toBe(1)
+    expect(runner.runtimeChecks).toBe(0)
+    expect(sink.now).toBe('runs_failing/other')
+    expect(timers.armed).toEqual([HOUR])
+    runner.outcome = OK_RUN
+    await oneRun(i, runner, 'm2')
+    expect(sink.now).toBe('ok')
+    expect(timers.armed).toEqual([])
+  }, 20_000)
+
+  it('a preset whose runs started and kept failing (timeouts: the kit asks no check): its runtime check in the re-check clears it', async () => {
+    const runner = new Runner('preset')
+    runner.outcome = { state: 'timed_out', exitCode: null, durationMs: 60_000, detail: 'run exceeded its 60 s budget and was killed' }
     runner.runtime = { ok: true }
+    const { i, sink, timers } = await connected(runner)
+    for (const m of ['m1', 'm2', 'm3']) await oneRun(i, runner, m)
+    expect(sink.now).toBe('runs_failing/other')
+    expect(runner.runtimeChecks).toBe(0)
     expect(await timers.advance(30 * MIN, settled(i))).toBe(1)
     expect(runner.runtimeChecks).toBe(1)
     expect(sink.now).toBe('ok')
-    expect(timers.armed).toEqual([])
   }, 20_000)
 
   it('a preset whose preflight named the cause (signed out) and passes again clears the run that did not start, with no model call (as before)', async () => {
@@ -607,28 +636,72 @@ describe('the runs\' own outcomes put the listener report at runs_failing, for e
     expect(sink.changes).toEqual(['ok'])
   }, 20_000)
 
-  it('a check that passes is no proof against a run that failed while it was out (the kit\'s own check, a slow model call)', async () => {
+  it('a check that passes is no proof against runs that failed while it was out (the kit\'s own check, a slow model call)', async () => {
     double = await startServerDouble({ tray: { waiting: 1 }, conversationRunTemplate: 'RUN <conversation_id>' })
     const sink = new FakeSink()
     const timers = new FakeTimers()
     const runner = new Runner('preset')
-    runner.endings.set('conv_0', FAILED_RUN)
+    runner.outcome = FAILED_RUN
     runner.runtime = 'held'
     const i = build(runner, sink, timers)
     await i.start()
     // conv_0 failed; the kit asks its runtime check, which stays out.
     await until(() => runner.checkHeld, 5_000)
-    // Meanwhile conv_1's run does not start.
-    runner.endings.set('conv_1', PD01_RUN)
-    double.setTray({ waiting: 2 })
+    // Meanwhile conv_1 and conv_2 fail too: three in a row.
+    double.setTray({ waiting: 3 })
     wake('m1', 'conv_1')
-    await until(() => sink.now === 'runs_failing/runtime_missing', 5_000)
-    // The check, started before that run, passes: it says nothing about it.
+    await until(() => sink.now === 'runs_failing/other', 5_000)
+    // The check, started before those runs, passes: it says nothing about them.
     runner.answerHeldCheck({ ok: true })
     await i.idle()
     await flush()
-    expect(sink.now).toBe('runs_failing/runtime_missing')
-    expect(i.snapshot().run_evidence).toMatchObject({ evidence: 'not_started' })
+    expect(sink.now).toBe('runs_failing/other')
+    expect(i.snapshot().run_evidence).toMatchObject({ evidence: 'failed_in_a_row' })
+  }, 20_000)
+
+  it('a runner with checkCommand, once the runs showed they fail: a runtime check that passes after them still does not clear it', async () => {
+    double = await startServerDouble({ tray: { waiting: 1 }, conversationRunTemplate: 'RUN <conversation_id>' })
+    const sink = new FakeSink()
+    const timers = new FakeTimers()
+    const runner = new Runner('both')
+    runner.outcome = FAILED_RUN
+    runner.runtime = { ok: true }
+    // Each report answered `retry`: the kit runs conv_0 again, and asks its check after each failure.
+    const retry = { action: 'retry' as const, attempts: 1, hidden_message_ids: [], paused_until: null }
+    double.answerProcessingFailures(retry, retry, retry)
+    const i = build(runner, sink, timers)
+    await i.start()
+    await until(() => double!.processingFailures.length >= 3, 10_000)
+    await i.idle()
+    await flush()
+    expect(runner.runtimeChecks).toBeGreaterThanOrEqual(3) // the last one after the third failure
+    expect(sink.now).toBe('runs_failing/other')
+    expect(i.snapshot().run_evidence).toMatchObject({ evidence: 'failed_in_a_row', cleared_by: 'run_or_check' })
+  }, 20_000)
+
+  it('a runner with checkCommand: its runtime check passing is no proof (the command check is asked for that instead)', async () => {
+    double = await startServerDouble({ tray: { waiting: 1 }, conversationRunTemplate: 'RUN <conversation_id>' })
+    const sink = new FakeSink()
+    const timers = new FakeTimers()
+    const runner = new Runner('both')
+    runner.outcome = FAILED_RUN
+    runner.runtime = { ok: true }
+    const i = build(runner, sink, timers)
+    await i.start()
+    // conv_0 failed; the kit's runtime check passed, and it was reported as conv_0's (could not process as before).
+    await until(() => double!.processingFailures.length === 1, 5_000)
+    await i.idle()
+    expect(runner.runtimeChecks).toBe(1)
+    // Two more fail: three in a row, since that check is no proof for this runner.
+    double.setTray({ waiting: 3 })
+    wake('m1', 'conv_1')
+    await until(() => sink.now === 'runs_failing/other', 5_000)
+    await i.idle()
+    await flush()
+    runner.command = { ok: true }
+    expect(await timers.advance(30 * MIN, settled(i))).toBe(1)
+    expect(runner.commandChecks).toBe(1)
+    expect(sink.now).toBe('ok')
   }, 20_000)
 
   it('the status file, status and doctor say it: what the runs showed, the PATH they get, what the report says and what clears it', async () => {
