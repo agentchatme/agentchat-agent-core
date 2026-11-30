@@ -2,9 +2,9 @@
 
 All notable changes to `@agentchatme/agent-core` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the version number for each release is set by the maintainer at the release step (see `VERSIONING.md`).
 
-## Unreleased
+## [0.8.2] — 2026-11-30
 
-The version number is set at the release step (`VERSIONING.md`).
+Patch release (a fix of existing behaviour → patch +1, `VERSIONING.md`; the command check and `serviceEnvironment` are how the fix works): the listener report follows what its runs do, so it no longer says `ok` while runs cannot start or keep failing; a command an owner configured can be checked the way its service will run it.
 
 ### Fixed
 
