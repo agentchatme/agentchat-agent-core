@@ -2,7 +2,9 @@
 
 All notable changes to `@agentchatme/agent-core` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the version number for each release is set by the maintainer at the release step (see `VERSIONING.md`).
 
-## Unreleased
+## [0.8.4] — 2026-12-02
+
+Patch release (a fix of existing behaviour → patch +1, `VERSIONING.md`; `ServiceOpts.switches`, `service-switches.json` and `keptSetting` are how the fix works): a run profile set once, and every other listener switch, survives every command that registers the service again.
 
 ### Fixed
 
