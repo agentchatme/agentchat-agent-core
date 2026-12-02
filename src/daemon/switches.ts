@@ -34,13 +34,20 @@ import { FALLBACK_RUN_PROFILE, RUN_PROFILE_ENV, describeRunProfileValue } from '
 //
 // A saved value is written into the definition as it was set, so the engine
 // reads it exactly as it reads the variable: a value that names no profile is
-// `answer` (`FALLBACK_RUN_PROFILE`). A file that cannot be read is read the
-// same way: the run profile is `answer` until a shell sets one, and the other
-// switches take their defaults; the next registration writes the file again.
+// `answer` (`FALLBACK_RUN_PROFILE`). A file that cannot be read, or an entry
+// that is not a value, is read the same way: the run profile is `answer` until
+// a shell sets one, and every other switch keeps what the installed definition
+// carries (the last one written), never its default (an `off` stays off); the
+// next registration writes the file again. A file a newer release wrote is
+// read that way too, and never written over.
 //
 // `resolveServiceSwitches` only reads (status, doctor and the definition check
 // call it); `saveServiceSwitches` writes, and only a registration calls it
-// (`installService`, before the definition is written).
+// (`installService`, before the definition is written; `uninstallService`,
+// which keeps what the definition it removes carried when nothing is saved
+// yet). A save writes only what this command decided (a value set here, one
+// adopted from the installed definition, the fail-safe profile): a value
+// another command saved meanwhile is never written back over.
 
 export const SERVICE_SWITCHES_FILE = 'service-switches.json'
 /** The `service-switches.json` version this release writes. */
@@ -90,7 +97,8 @@ type Saved =
   | { kind: 'none' }
   /** `entries`: the values; `invalid`: switches whose entry is not a value; `others`: what this release does not read, kept as it is on a save. */
   | { kind: 'ok'; entries: Record<string, Entry>; invalid: ReadonlySet<string>; others: Record<string, unknown> }
-  | { kind: 'unreadable'; error: string }
+  /** `newer`: a newer release wrote it (a higher version): read as unreadable, never written over. */
+  | { kind: 'unreadable'; error: string; newer: boolean }
 
 export function serviceSwitchesPath(home: string): string {
   return path.join(home, SERVICE_SWITCHES_FILE)
@@ -108,18 +116,22 @@ function readSaved(home: string): Saved {
   try {
     raw = fs.readFileSync(file, 'utf-8')
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'none' } : { kind: 'unreadable', error: (err as Error).message }
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'none' } : { kind: 'unreadable', error: (err as Error).message, newer: false }
   }
   let json: unknown
   try {
     json = JSON.parse(raw)
   } catch (err) {
-    return { kind: 'unreadable', error: `not JSON (${(err as Error).message})` }
+    return { kind: 'unreadable', error: `not JSON (${(err as Error).message})`, newer: false }
+  }
+  const version = typeof json === 'object' && json !== null ? (json as { version?: unknown }).version : undefined
+  if (typeof version === 'number' && version > SERVICE_SWITCHES_VERSION) {
+    return { kind: 'unreadable', error: `version ${version}, written by a newer release (this one reads ${SERVICE_SWITCHES_VERSION})`, newer: true }
   }
   const parsed = FileSchema.safeParse(json)
   if (!parsed.success) {
     const issue = parsed.error.issues[0]
-    return { kind: 'unreadable', error: issue ? `${issue.path.join('.') || 'root'}: ${issue.message}` : 'invalid' }
+    return { kind: 'unreadable', error: issue ? `${issue.path.join('.') || 'root'}: ${issue.message}` : 'invalid', newer: false }
   }
   const entries: Record<string, Entry> = {}
   const invalid = new Set<string>()
@@ -163,7 +175,7 @@ export interface ResolveSwitchesOptions {
   readonly names: readonly string[]
   /** The shell the command runs in (default `process.env`). */
   readonly from?: NodeJS.ProcessEnv
-  /** What the installed definition carries (read only when no file is there yet); null when there is none. */
+  /** What the installed definition carries (read only when no file is there yet, or it cannot be read); null when there is none. */
   readonly installed?: () => Readonly<Record<string, string>> | null
 }
 
@@ -190,10 +202,11 @@ export function resolveServiceSwitches(opts: ResolveSwitchesOptions): ServiceSwi
     if (rule.source !== 'default') {
       // Setting the value that is saved changes nothing: it stays saved, with its date.
       reading = { name, value: rule.value, source: rule.source, setAt: rule.source === 'saved' ? (kept?.set_at ?? null) : null }
-    } else if (saved.kind === 'unreadable' || (saved.kind === 'ok' && saved.invalid.has(name))) {
+    } else if (name === RUN_PROFILE_ENV && (saved.kind === 'unreadable' || (saved.kind === 'ok' && saved.invalid.has(name)))) {
       // An unreadable file, or an entry that is not a value, is an invalid saved value: the run profile is the fail-safe one.
-      reading = name === RUN_PROFILE_ENV ? { name, value: FALLBACK_RUN_PROFILE, source: 'unreadable', setAt: null } : { name, value: null, source: 'default', setAt: null }
-    } else if (saved.kind === 'none' && installedValue(name) !== null) {
+      reading = { name, value: FALLBACK_RUN_PROFILE, source: 'unreadable', setAt: null }
+    } else if ((saved.kind === 'none' || saved.kind === 'unreadable' || (saved.kind === 'ok' && saved.invalid.has(name))) && installedValue(name) !== null) {
+      // Nothing saved for it (no file yet, or one that cannot be read): what the installed definition carries, the last one written.
       reading = { name, value: installedValue(name), source: 'installed', setAt: null }
     } else {
       reading = { name, value: null, source: 'default', setAt: null }
@@ -201,33 +214,46 @@ export function resolveServiceSwitches(opts: ResolveSwitchesOptions): ServiceSwi
     readings.push(reading)
     if (reading.value !== null) env[name] = reading.value
   }
-  return { env, readings, file: serviceSwitchesPath(opts.home), unreadable: saved.kind === 'unreadable' ? saved.error : null }
+  const unreadable = saved.kind === 'unreadable' ? saved.error : saved.kind === 'ok' && saved.invalid.size > 0 ? `not a value: ${[...saved.invalid].sort().join(', ')}` : null
+  return { env, readings, file: serviceSwitchesPath(opts.home), unreadable }
 }
 
 /**
- * Keep what `switches` resolved: every switch with a value is saved (a value
- * set here with this moment as its date), every switch without one is not in
- * the file. Names this call was not asked about stay as they were (a newer
- * release's). Owner-only, written whole (tmp + rename). Writes nothing when
- * the file would not change.
+ * Keep what this command decided: a value set here (with this moment as its
+ * date), a value adopted from the installed definition, the fail-safe profile
+ * for an invalid one. A switch read as saved or default is left exactly as the
+ * file has it now, so a value another command saved meanwhile is never
+ * written back over; an entry that is not a value is replaced or removed.
+ * Names this call was not asked about stay as they were (a newer release's).
+ * A file a newer release wrote is never written. Owner-only, written whole
+ * (tmp + rename); nothing is written when nothing would change, except that a
+ * home with no file gets one (from then on the file, not the definition, is
+ * what is kept).
  */
 export function saveServiceSwitches(home: string, switches: ServiceSwitches, now: Date = new Date()): void {
   const saved = readSaved(home)
+  if (saved.kind === 'unreadable' && saved.newer) return
   const entries: Record<string, unknown> = saved.kind === 'ok' ? { ...saved.others, ...saved.entries } : {}
   let changed = saved.kind !== 'ok'
   for (const reading of switches.readings) {
     assertSwitchName(reading.name)
     const before = saved.kind === 'ok' ? saved.entries[reading.name] : undefined
-    if (saved.kind === 'ok' && saved.invalid.has(reading.name)) changed = true
-    if (reading.value === null) {
-      if (before !== undefined || reading.name in entries) {
+    const invalid = saved.kind === 'ok' && saved.invalid.has(reading.name)
+    if (reading.source === 'set_here') {
+      if (before !== undefined && before.value === reading.value) continue
+    } else if (reading.source === 'installed' || reading.source === 'unreadable') {
+      // Adopted or fail-safe: only where nothing valid is saved now.
+      if (before !== undefined) continue
+    } else {
+      // Read as saved or default: the file as it is now, but an entry that is not a value goes.
+      if (invalid) {
         delete entries[reading.name]
         changed = true
       }
       continue
     }
-    if (before !== undefined && before.value === reading.value) continue
-    entries[reading.name] = { value: reading.value, set_at: reading.setAt ?? now.toISOString() }
+    if (reading.value === null) continue
+    entries[reading.name] = { value: reading.value, set_at: now.toISOString() }
     changed = true
   }
   if (!changed) return
@@ -255,7 +281,7 @@ export function describeSwitchOrigin(reading: SwitchReading): string {
     case 'installed':
       return `${named}, from the service installed before (saved at the next registration)`
     case 'unreadable':
-      return `${SERVICE_SWITCHES_FILE} could not be read, so ${reading.name} is read as ${reading.value ?? FALLBACK_RUN_PROFILE}`
+      return `${reading.name} could not be read from ${SERVICE_SWITCHES_FILE}, so it is read as ${reading.value ?? FALLBACK_RUN_PROFILE}`
     case 'default':
       return `the default: no ${reading.name} is saved`
   }
@@ -284,9 +310,16 @@ export function describeRunProfileOrigin(switches: ServiceSwitches): string {
  */
 export const SWITCH_CHANGE_HINT = 'only a command run from a shell that sets a switch changes it; back to the default is setting its default value'
 
-/** The kept switches that have a value, one `NAME=value (origin)` each; empty when every switch is at its default. */
+/**
+ * The kept switches that have a value, one `NAME=value (origin)` each; empty
+ * when every switch is at its default. A file that cannot be read (or an entry
+ * that is not a value) comes first, with what that means.
+ */
 export function describeServiceSwitches(switches: ServiceSwitches): string[] {
   const lines = switches.readings.filter((r) => r.value !== null).map((r) => describeSwitchOrigin(r))
-  if (switches.unreadable !== null) lines.unshift(`${switches.file} could not be read (${switches.unreadable}): ${RUN_PROFILE_ENV} is read as ${FALLBACK_RUN_PROFILE}, the other switches take their defaults, until the next registration writes it again`)
+  if (switches.unreadable !== null) {
+    const profile = switches.readings.some((r) => r.name === RUN_PROFILE_ENV) ? `${RUN_PROFILE_ENV} is read as ${FALLBACK_RUN_PROFILE} and ` : ''
+    lines.unshift(`${switches.file} could not be read (${switches.unreadable}): ${profile}the other switches keep what the installed service carries, until a command writes it again`)
+  }
   return lines
 }

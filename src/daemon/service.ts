@@ -136,7 +136,7 @@ export function planForTest(opts: ServiceOpts): Plan {
  * definition. Reads only: the switches file, and the installed definition
  * when there is no file yet. Null when `opts` keeps none.
  */
-export function serviceSwitches(opts: ServiceOpts): ServiceSwitches | null {
+export function serviceSwitches(opts: ServiceRef & { readonly switches?: ServiceSwitchOpts }): ServiceSwitches | null {
   if (opts.switches === undefined) return null
   return resolveServiceSwitches({
     home: path.resolve(opts.home),
@@ -1244,9 +1244,16 @@ export function installService(opts: ServiceOpts): void {
   throw new Error(`service install is not supported on ${process.platform} — run \`agentchatd start\` under your own supervisor`)
 }
 
-export function uninstallService(opts: ServiceRef): void {
+export function uninstallService(opts: ServiceRef & { readonly switches?: ServiceSwitchOpts }): void {
   const label = serviceLabel(opts.label)
   const home = path.resolve(opts.home)
+  // The definition about to go may be the only record of a switch set before
+  // switches were kept (a service an earlier release registered): kept first,
+  // from no shell, so a later registration still has it.
+  if (opts.switches !== undefined) {
+    const kept = serviceSwitches({ ...opts, switches: { names: opts.switches.names, from: {} } })
+    if (kept !== null) saveServiceSwitches(home, kept)
+  }
   const wm = winMode()
   if (wm) return uninstallWindows(label, wm)
   if (serviceHostOs() === 'linux') {

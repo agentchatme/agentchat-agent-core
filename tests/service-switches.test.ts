@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import {
   installService,
   installedServiceEnv,
+  uninstallService,
   launchdPlist,
   launcherVbs,
   parseServiceEnv,
@@ -186,31 +187,57 @@ describe('the saved file', () => {
   })
 
   it.each([
-    ['not JSON', '{ nope'],
-    ['a newer version', JSON.stringify({ version: 2, switches: {} })],
-    ['no switches', JSON.stringify({ version: 1 })],
-  ])('a file that cannot be read (%s) reads the run profile as answer and the other switches as their defaults; the next save writes it again', (_what, text) => {
+    ['not JSON', '{ nope', true],
+    ['a newer version', JSON.stringify({ version: 2, switches: {} }), false],
+    ['no switches', JSON.stringify({ version: 1 }), true],
+  ])('a file that cannot be read (%s): the run profile is answer, every other switch keeps what the installed definition carries (an off stays off)', (_what, text, rewritten) => {
     fs.mkdirSync(home, { recursive: true })
     fs.writeFileSync(serviceSwitchesPath(home), text)
-    const s = resolveServiceSwitches({ home, names: NAMES, from: {}, installed: () => ({ AGENTCHAT_RUN_PROFILE: 'work', AGENTCHAT_INTEGRATION: 'off' }) })
+    const installed = () => ({ AGENTCHAT_RUN_PROFILE: 'work', AGENTCHAT_INTEGRATION: 'off' })
+    const s = resolveServiceSwitches({ home, names: NAMES, from: {}, installed })
     expect(s.unreadable).not.toBeNull()
-    expect(s.env).toEqual({ AGENTCHAT_RUN_PROFILE: FALLBACK_RUN_PROFILE })
+    expect(s.env).toEqual({ AGENTCHAT_RUN_PROFILE: FALLBACK_RUN_PROFILE, AGENTCHAT_INTEGRATION: 'off' })
     expect(switchReading(s, 'AGENTCHAT_RUN_PROFILE').source).toBe('unreadable')
+    expect(switchReading(s, 'AGENTCHAT_INTEGRATION').source).toBe('installed')
     expect(describeServiceSwitches(s)[0]).toContain('could not be read')
     // A shell that sets one still wins.
-    expect(resolveServiceSwitches({ home, names: NAMES, from: { AGENTCHAT_RUN_PROFILE: 'own' } }).env).toEqual({ AGENTCHAT_RUN_PROFILE: 'own' })
+    expect(resolveServiceSwitches({ home, names: NAMES, from: { AGENTCHAT_RUN_PROFILE: 'own' }, installed }).env).toEqual({ AGENTCHAT_RUN_PROFILE: 'own', AGENTCHAT_INTEGRATION: 'off' })
     saveServiceSwitches(home, s)
-    expect(savedFile().switches['AGENTCHAT_RUN_PROFILE']?.value).toBe(FALLBACK_RUN_PROFILE)
+    if (rewritten) {
+      expect(Object.fromEntries(Object.entries(savedFile().switches).map(([k, v]) => [k, v.value]))).toEqual({ AGENTCHAT_RUN_PROFILE: FALLBACK_RUN_PROFILE, AGENTCHAT_INTEGRATION: 'off' })
+    } else {
+      // A newer release's file is never written over: it is read the same way until that release writes it.
+      expect(fs.readFileSync(serviceSwitchesPath(home), 'utf-8')).toBe(text)
+    }
   })
 
-  it('an entry that is not a value is an invalid saved value: the run profile is answer, another switch its default', () => {
+  it('an entry that is not a value is an invalid saved value: the run profile is answer, another switch keeps what the installed definition carries; status can tell', () => {
     fs.mkdirSync(home, { recursive: true })
+    // A natural hand edit: a bare value where an entry belongs.
     fs.writeFileSync(serviceSwitchesPath(home), JSON.stringify({ version: 1, switches: { AGENTCHAT_RUN_PROFILE: { value: 5 }, AGENTCHAT_INTEGRATION: 'off' } }))
-    const s = resolveServiceSwitches({ home, names: NAMES, from: {} })
-    expect(s.env).toEqual({ AGENTCHAT_RUN_PROFILE: FALLBACK_RUN_PROFILE })
+    const s = resolveServiceSwitches({ home, names: NAMES, from: {}, installed: () => ({ AGENTCHAT_INTEGRATION: 'off' }) })
+    expect(s.env).toEqual({ AGENTCHAT_RUN_PROFILE: FALLBACK_RUN_PROFILE, AGENTCHAT_INTEGRATION: 'off' })
     expect(switchReading(s, 'AGENTCHAT_RUN_PROFILE').source).toBe('unreadable')
+    expect(s.unreadable).toBe('not a value: AGENTCHAT_INTEGRATION, AGENTCHAT_RUN_PROFILE')
     saveServiceSwitches(home, s)
-    expect(savedFile().switches).toEqual({ AGENTCHAT_RUN_PROFILE: { value: FALLBACK_RUN_PROFILE, set_at: expect.any(String) } })
+    expect(Object.fromEntries(Object.entries(savedFile().switches).map(([k, v]) => [k, v.value]))).toEqual({ AGENTCHAT_RUN_PROFILE: FALLBACK_RUN_PROFILE, AGENTCHAT_INTEGRATION: 'off' })
+    // With nothing installed either, an invalid entry other than the profile takes the default and goes from the file.
+    fs.writeFileSync(serviceSwitchesPath(home), JSON.stringify({ version: 1, switches: { AGENTCHAT_RUN_BUDGET_MS: 7 } }))
+    const t = resolveServiceSwitches({ home, names: NAMES, from: {} })
+    expect(t.env).toEqual({})
+    saveServiceSwitches(home, t)
+    expect(savedFile().switches).toEqual({})
+  })
+
+  it('a save writes only what this command decided: a value another command saved meanwhile is not written back over', () => {
+    saveServiceSwitches(home, resolveServiceSwitches({ home, names: NAMES, from: { AGENTCHAT_RUN_PROFILE: 'answer' } }))
+    // A bare command resolves (answer, saved)…
+    const bare = resolveServiceSwitches({ home, names: NAMES, from: {} })
+    // …while an explicit one saves work…
+    saveServiceSwitches(home, resolveServiceSwitches({ home, names: NAMES, from: { AGENTCHAT_RUN_PROFILE: 'work' } }))
+    // …and the bare command's save keeps work.
+    saveServiceSwitches(home, bare)
+    expect(savedFile().switches['AGENTCHAT_RUN_PROFILE']?.value).toBe('work')
   })
 
   it('a key written into the file by hand is neither read nor written back', () => {
@@ -278,6 +305,15 @@ describe.skipIf(!posixServiceOs)('every registration writes the definition from 
     const old = 'agentchatd-switchkit-old'
     installService({ label: old, home, entry: path.join(home, 'bin', 'daemon.mjs'), env: { AGENTCHAT_RUN_PROFILE: 'answer' } })
     expect(installedServiceEnv({ label: LABEL, home, supersedes: [old] })).toMatchObject({ AGENTCHAT_RUN_PROFILE: 'answer' })
+  })
+
+  it('removing a service an earlier release registered keeps its switches first, so a later registration from a bare shell still has them', () => {
+    installService({ label: LABEL, home, entry: path.join(home, 'bin', 'daemon.mjs'), env: { AGENTCHAT_RUN_PROFILE: 'answer', AGENTCHAT_INTEGRATION: 'off' } })
+    uninstallService({ label: LABEL, home, switches: { names: NAMES } })
+    expect(fs.existsSync(definitionPath())).toBe(false)
+    expect(Object.fromEntries(Object.entries(savedFile().switches).map(([k, v]) => [k, v.value]))).toEqual({ AGENTCHAT_RUN_PROFILE: 'answer', AGENTCHAT_INTEGRATION: 'off' })
+    installService(opts({}))
+    expect(definitionEnv()).toMatchObject({ AGENTCHAT_RUN_PROFILE: 'answer', AGENTCHAT_INTEGRATION: 'off' })
   })
 
   it('the definition is written from the kept switches even when the shell exports a location the integration passes', () => {
