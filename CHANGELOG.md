@@ -2,12 +2,18 @@
 
 All notable changes to `@agentchatme/agent-core` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the version number for each release is set by the maintainer at the release step (see `VERSIONING.md`).
 
-## [Unreleased]
+## [0.8.3] — 2026-12-02
+
+Patch release (a fix of existing behaviour → patch +1, `VERSIONING.md`; `signupApiBase()` and `pnpm refresh-manual` are how the fix works): a first install with no account places the manual the server serves, not the copy bundled at release; the bundled copy is the served 2.4.50 and checked at every tag; `agentchatme` ^1.13.0 and `ws` ^8.23.1.
 
 ### Fixed
 
 - **A first install with no account places the current manual, not the bundled copy.** With no key there were no texts to say which manual is current, so `syncManual` wrote the copy this package bundled: on 2026-12-02 a Claude Code install placed 2.4.29 while 2.4.50 was served, and the agent repeated, while it signed up, advice the current manual had dropped. With nothing announced, `syncManual` now asks the server with no key (`GET /v1/texts/manual`, the SDK kit's `fetchServedManual`) at the identity's API base, or with no identity at the base a sign-up would use (`AGENTCHAT_API_BASE`, else production), and places that manual exactly as the texts' own announcement (the kit's `syncManual`: host pin, redirect checks, size cap, the announced version and sha256, no credentials). Offline, or against a server without the route, it keeps an existing file and writes the bundled copy where there is none, as before, and the result's `error` (and `describeManualSync`'s line) says why. Texts in hand are still the only source once there is a key. `signupApiBase()` is exported.
 - **The bundled manual is 2.4.50** (sha256 `ea77dbac…`), the served one. `pnpm refresh-manual` refreshes it through the same announcement and checks, and the publish workflow refuses a tag whose copy is not the served one (`scripts/refresh-manual.mjs --check`, network at tag time only).
+
+### Changed
+
+- **`agentchatme` is `^1.13.0`**, the release that ships `integration.fetchServedManual`.
 
 ### Security
 
