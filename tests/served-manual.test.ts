@@ -30,6 +30,8 @@ import { log } from '../src/util/log.js'
 const URL_ = 'https://agentchat.me/skill.md'
 /** Where the texts came from: production's API base. */
 const API = 'https://api.agentchat.me'
+/** Where the server says which manual is current, with no key. */
+const ANNOUNCE = `${API}/v1/texts/manual`
 const BUNDLED = manualVersion(MANUAL)!
 
 /** A manual the bundle does not carry: front matter like the real one, a different version. */
@@ -226,23 +228,26 @@ describe('syncManual — the bundled copy only when there is no file', () => {
     expect(describeManualSync(r)).toMatch(/^bundled copy .* served 9\.1\.0 could not be fetched: fetch failed/)
   })
 
-  it('nothing announced (no texts in hand) and no file: the bundled copy, with nothing fetched', async () => {
-    const f = fakeFetch(() => ok('unused'))
+  it('nothing announced, and the server cannot say which manual is current (offline): no file gets the bundled copy, and why', async () => {
+    const f = refused()
     const r = await syncManual({ apiBase: API, path: file, served: null, fetch: f })
-    expect(f.calls).toEqual([])
-    expect(r).toMatchObject({ state: 'fallback', upToDate: null, error: null })
+    expect(f.calls).toEqual([ANNOUNCE])
+    expect(r).toMatchObject({ state: 'fallback', source: 'bundled', served: null, upToDate: null, written: true })
     expect(fs.readFileSync(file, 'utf-8')).toBe(MANUAL)
+    expect(describeManualSync(r)).toBe(
+      `bundled copy ${BUNDLED} → ${file} (no served version in hand to check it against; ${ANNOUNCE} did not say which manual is current: fetch failed)`,
+    )
   })
 
-  it('nothing announced and a file there: the file is kept as it is, whatever its version', async () => {
+  it('nothing announced, the server cannot say, and a file there: the file is kept as it is, whatever its version', async () => {
     const old = servedText('0.0.1')
     place(old)
-    const f = fakeFetch(() => ok('unused'))
+    const f = fakeFetch(() => new Response(JSON.stringify({ code: 'UNAUTHORIZED', message: 'Missing API key' }), { status: 401 }))
     const r = await syncManual({ apiBase: API, path: file, served: null, fetch: f })
-    expect(f.calls).toEqual([])
-    expect(r).toMatchObject({ state: 'kept', upToDate: null, error: null, written: false })
+    expect(f.calls).toEqual([ANNOUNCE]) // an older server: the announcement needs a key there
+    expect(r).toMatchObject({ state: 'kept', upToDate: null, written: false })
     expect(fs.readFileSync(file, 'utf-8')).toBe(old)
-    expect(describeManualSync(r)).toBe(`unchecked (have 0.0.1; no served version in hand) — ${file}`)
+    expect(describeManualSync(r)).toBe(`unchecked (have 0.0.1; no served version in hand; ${ANNOUNCE} did not say which manual is current: Missing API key) — ${file}`)
   })
 
   it('no file and nothing writable: failed, said so', async () => {
@@ -252,6 +257,90 @@ describe('syncManual — the bundled copy only when there is no file', () => {
     const r = await syncManual({ apiBase: API, path: file, served: served('9.1.0'), fetch: refused() })
     expect(r.state).toBe('failed')
     expect(fs.existsSync(file)).toBe(false)
+  })
+})
+
+describe('syncManual — nothing announced: the server is asked which manual is current, with no key', () => {
+  const live = servedText('9.1.0', 'The current manual.\n')
+  const sha = (text: string): string => createHash('sha256').update(text).digest('hex')
+  const announcing = (manual: ServedManual, body = live): FakeFetch =>
+    fakeFetch((url) => (url.endsWith('/v1/texts/manual') ? Response.json({ version: '1', manual }) : url === manual.url ? ok(body) : new Response('no', { status: 404 })))
+
+  it('a first install (no account, no file): the announced manual is downloaded and placed, not the bundled copy', async () => {
+    const f = announcing({ ...served('9.1.0'), sha256: sha(live) })
+    const r = await syncManual({ apiBase: API, path: file, served: null, fetch: f })
+    expect(f.calls).toEqual([ANNOUNCE, URL_])
+    expect(r).toMatchObject({ state: 'updated', source: 'download', previous: null, version: '9.1.0', served: '9.1.0', upToDate: true, error: null })
+    expect(fs.readFileSync(file, 'utf-8')).toBe(live)
+    expect(describeManualSync(r)).toBe(`9.1.0 downloaded from ${URL_} → ${file}`)
+  })
+
+  it('neither request carries credentials', async () => {
+    const seen: Array<string | null> = []
+    const f = fakeFetch((url, init) => {
+      seen.push(new Headers(init.headers).get('authorization'))
+      return url.endsWith('/v1/texts/manual') ? Response.json({ version: '1', manual: served('9.1.0') }) : ok(live)
+    })
+    await syncManual({ apiBase: API, path: file, served: null, fetch: f })
+    expect(f.calls).toEqual([ANNOUNCE, URL_])
+    expect(seen).toEqual([null, null])
+  })
+
+  it('an older file is brought to the announced manual; one already at it is current, with nothing downloaded', async () => {
+    place(servedText('0.0.1'))
+    const f = announcing({ ...served('9.1.0'), sha256: sha(live) })
+    expect(await syncManual({ apiBase: API, path: file, served: null, fetch: f })).toMatchObject({ state: 'updated', previous: '0.0.1', version: '9.1.0' })
+    const again = announcing({ ...served('9.1.0'), sha256: sha(live) })
+    expect(await syncManual({ apiBase: API, path: file, served: null, fetch: again })).toMatchObject({ state: 'current' })
+    expect(again.calls).toEqual([ANNOUNCE])
+  })
+
+  it('the announcement gets every check the texts\' own gets: other bytes than its sha256 are refused, the bundled copy placed, and why', async () => {
+    const f = announcing({ ...served('9.1.0'), sha256: sha(live) }, servedText('9.1.0', 'tampered\n'))
+    const r = await syncManual({ apiBase: API, path: file, served: null, fetch: f })
+    expect(r).toMatchObject({ state: 'fallback', source: 'bundled', served: '9.1.0', upToDate: false })
+    expect(r.error).toMatch(/sha256/)
+    expect(fs.readFileSync(file, 'utf-8')).toBe(MANUAL)
+  })
+
+  it('an announced address off the allowed hosts is refused before a request', async () => {
+    const f = announcing(served('9.1.0', 'https://agentchat.example.test/skill.md'))
+    const r = await syncManual({ apiBase: API, path: file, served: null, fetch: f })
+    expect(f.calls).toEqual([ANNOUNCE])
+    expect(r).toMatchObject({ state: 'fallback', served: '9.1.0' })
+    expect(r.error).toMatch(/refusing .* is neither agentchat\.me nor the API's own host/)
+  })
+
+  it('no identity (no API base): the base a sign-up would use is asked — AGENTCHAT_API_BASE, else production', async () => {
+    const prior = process.env['AGENTCHAT_API_BASE']
+    try {
+      delete process.env['AGENTCHAT_API_BASE']
+      const prod = announcing({ ...served('9.1.0'), sha256: sha(live) })
+      expect(await syncManual({ apiBase: null, path: file, served: null, fetch: prod })).toMatchObject({ state: 'updated', version: '9.1.0' })
+      expect(prod.calls).toEqual([ANNOUNCE, URL_])
+      fs.rmSync(file)
+      process.env['AGENTCHAT_API_BASE'] = ' http://127.0.0.1:3000/ '
+      const dev = announcing({ ...served('9.1.0', 'http://127.0.0.1:3000/skill.md'), sha256: sha(live) })
+      expect(await syncManual({ apiBase: null, path: file, served: null, fetch: dev })).toMatchObject({ state: 'updated', version: '9.1.0' })
+      expect(dev.calls).toEqual(['http://127.0.0.1:3000/v1/texts/manual', 'http://127.0.0.1:3000/skill.md'])
+    } finally {
+      if (prior === undefined) delete process.env['AGENTCHAT_API_BASE']
+      else process.env['AGENTCHAT_API_BASE'] = prior
+    }
+  })
+
+  it('a plain-HTTP API base off loopback is not asked: nothing fetched, the bundled copy, and why', async () => {
+    const f = fakeFetch(() => ok('unused'))
+    const r = await syncManual({ apiBase: 'http://api.example.test', path: file, served: null, fetch: f })
+    expect(f.calls).toEqual([])
+    expect(r).toMatchObject({ state: 'fallback', served: null })
+    expect(r.error).toMatch(/not HTTPS/)
+  })
+
+  it('with texts in hand the announcement is never asked: the texts are the source', async () => {
+    const f = fakeFetch(() => ok(live))
+    await syncManual({ apiBase: API, path: file, served: served('9.1.0'), fetch: f })
+    expect(f.calls).toEqual([URL_])
   })
 })
 

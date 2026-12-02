@@ -401,7 +401,7 @@ How the presets map `answer`:
 
 ## Refreshing the bundled manual
 
-`src/skill/agentchat.skill.md` is the fallback copy: `https://agentchat.me/skill.md` as served when the release was cut. Installed skill files follow the served manual on their own; refresh this copy at release time so a first install offline is not far behind: replace the file with the served one (`curl -fsS https://agentchat.me/skill.md -o src/skill/agentchat.skill.md`), run `node scripts/embed-manual.mjs`, bump the pinned version in `tests/manual.test.ts`, and commit — the test fails when the markdown and the embedded module drift.
+`src/skill/agentchat.skill.md` is the fallback copy: `https://agentchat.me/skill.md` as served when the release was cut. Installed skill files follow the served manual on their own (a first install with no account asks the server which manual is current, `GET /v1/texts/manual`, and downloads it); this copy is written only when that cannot be done (offline). Refresh it in every release PR with `pnpm refresh-manual`: it asks the same announcement, downloads and checks the served manual through the SDK kit (`fetchServedManual`, `syncManual`), writes it here, regenerates `src/skill/manual-text.ts` (`scripts/embed-manual.mjs`) and moves the version `tests/manual.test.ts` pins; commit the three files. The publish workflow runs `node scripts/refresh-manual.mjs --check` at tag time and stops a release whose copy is not the served one. The test fails when the markdown and the embedded module drift.
 
 ## Development
 

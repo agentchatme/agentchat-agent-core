@@ -15,12 +15,13 @@ import { MANUAL_TEXT } from './manual-text.js'
 // `ManualSync`).
 //
 // What is bundled here is the fallback for a skill file that does not exist
-// yet and cannot be downloaded (a first install offline, or with no account
-// to ask the server which version is current) — a byte copy of the served
-// manual at release time, never a second source of truth.
-// `src/skill/agentchat.skill.md` is that copy; `manual-text.ts` is generated
-// from it by `scripts/embed-manual.mjs` so the text ships inside the bundle
-// with no file to resolve at runtime.
+// yet and cannot be downloaded (a first install offline; with no account,
+// the server is asked which version is current with no key) — a byte copy of
+// the served manual at release time, never a second source of truth.
+// `src/skill/agentchat.skill.md` is that copy (`pnpm refresh-manual`;
+// the publish gate checks it); `manual-text.ts` is generated from it by
+// `scripts/embed-manual.mjs` so the text ships inside the bundle with no file
+// to resolve at runtime.
 
 /**
  * Where the manual is when no served texts are in hand: the offline floor for

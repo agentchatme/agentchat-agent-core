@@ -59,6 +59,7 @@ export {
 // Identity — credential + pending sign-up storage, always scoped to a given home.
 export {
   DEFAULT_API_BASE,
+  signupApiBase,
   credentialsPath,
   pendingPath,
   statePath,

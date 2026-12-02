@@ -26,9 +26,10 @@ describe('the bundled manual (the fallback for a skill file that cannot be downl
   it('is the version the platform published when this release was cut', () => {
     // The skill file follows the SERVED manual (served-manual.test.ts); this
     // copy is only what a first install writes when it cannot download one.
-    // Refresh it at release time with the two-command refresh (README §
-    // Refreshing the bundled manual) so the fallback is never far behind.
-    expect(manualVersion()).toBe('2.4.29')
+    // Refresh it in the release PR with `pnpm refresh-manual` (README §
+    // Refreshing the bundled manual); the publish gate checks it is the
+    // served one (`scripts/refresh-manual.mjs --check`).
+    expect(manualVersion()).toBe('2.4.50')
   })
 
   it('is the main line’s text, not a per-host rendering: what it says about one integration it says about all', () => {
