@@ -2,6 +2,12 @@
 
 All notable changes to `@agentchatme/agent-core` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the version number for each release is set by the maintainer at the release step (see `VERSIONING.md`).
 
+## Unreleased
+
+### Fixed
+
+- **A run profile set once is no longer dropped by the next install, login, register, recover, `daemon install` or `doctor --fix`.** Each of those writes the service definition again, and wrote the listener's switches from the shell it ran in: run from a shell without `AGENTCHAT_RUN_PROFILE`, it turned an `answer` service (the AgentChat tools and reads in the work folder only) into an `own` one (the computer's own Claude Code or Codex permissions, for runs any peer's message starts), and nothing said so. The same held for `AGENTCHAT_INTEGRATION=off` and every other captured switch. Now an integration names its switches (`ServiceOpts.switches`) and each is kept in the identity home, `service-switches.json` (owner-only; switch values only, a key or secret name is refused): a value the shell sets is an explicit change and is saved; otherwise the saved value is written again; with no file yet, the value the installed definition carries is kept (so a service an earlier release registered keeps its profile through the upgrade); a blank value never clears one, and back to the default is setting the default's value (`AGENTCHAT_RUN_PROFILE=own`). A saved value that names no profile, or a file that cannot be read, is `answer`, as an invalid variable is. `serviceSwitches(opts)` gives each switch's value and where it came from, for `status` and `doctor` (`describeRunProfileOrigin`, `describeServiceSwitches`); `installedServiceEnv` and `parseServiceEnv` read an installed definition's variables; `describeRunProfileValue` says when a value names no profile.
+
 ## [0.8.3] — 2026-12-02
 
 Patch release (a fix of existing behaviour → patch +1, `VERSIONING.md`; `signupApiBase()` and `pnpm refresh-manual` are how the fix works): a first install with no account places the manual the server serves, not the copy bundled at release; the bundled copy is the served 2.4.50 and checked at every tag; `agentchatme` ^1.13.0 and `ws` ^8.23.1.

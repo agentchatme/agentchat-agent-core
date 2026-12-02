@@ -185,6 +185,7 @@ export {
   DEFAULT_RUN_BUDGET_MS,
   isRunProfile,
   resolveRunProfile,
+  describeRunProfileValue,
   PEER_RUN_WARNING,
   OWN_RUN_WARNING,
   ownProfileLine,
@@ -387,6 +388,9 @@ export {
   xmlEscape,
   launchdPlist,
   serviceEnvironment,
+  serviceSwitches,
+  installedServiceEnv,
+  parseServiceEnv,
   parseSystemdEnvironment,
   stableServicePath,
   LAUNCHD_BASE_ENV,
@@ -394,10 +398,31 @@ export {
   WSL_BASE_ENV,
   type ServiceEnvironment,
   type ServiceOpts,
+  type ServiceSwitchOpts,
   type ServiceRef,
   type ServiceCommandRunner,
   type Plan,
 } from './daemon/service.js'
+// The listener's switches, kept in the identity home so a registration from a
+// shell that does not set them keeps them (`service-switches.json`).
+export {
+  SERVICE_SWITCHES_FILE,
+  SERVICE_SWITCHES_VERSION,
+  SWITCH_CHANGE_HINT,
+  serviceSwitchesPath,
+  resolveServiceSwitches,
+  saveServiceSwitches,
+  describeSwitchOrigin,
+  describeRunProfileOrigin,
+  describeServiceSwitches,
+  switchReading,
+  keptSetting,
+  assertSwitchName,
+  type ServiceSwitches,
+  type SwitchReading,
+  type SwitchSource,
+  type ResolveSwitchesOptions,
+} from './daemon/switches.js'
 
 // The daemon's socket layer lives at `@agentchatme/agent-core/daemon`, not
 // here: it depends on `ws` (CommonJS, dynamic require), which must never be
