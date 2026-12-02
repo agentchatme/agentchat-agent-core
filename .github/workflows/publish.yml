@@ -37,6 +37,12 @@ jobs:
         run: |
           pkg="v$(node -p "require('./package.json').version")"
           [ "$pkg" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != package $pkg"; exit 1; }
+      # The fallback a first install writes offline is the manual of the day
+      # the release was cut: the served one (GET /v1/texts/manual, no key),
+      # not one that drifted behind. Network only here, at tag time; PR CI
+      # never needs it. Fix a failure with `pnpm refresh-manual` in a PR.
+      - name: the bundled manual is the served one
+        run: node scripts/refresh-manual.mjs --check
 
   publish:
     needs: gate

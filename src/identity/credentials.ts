@@ -27,6 +27,11 @@ import { atomicWriteFile, readJsonFile } from '../util/fsutil.js'
 
 export const DEFAULT_API_BASE = 'https://api.agentchat.me'
 
+/** The API base an agent with no credentials yet would sign up at: `AGENTCHAT_API_BASE`, else production. */
+export function signupApiBase(env: NodeJS.ProcessEnv = process.env): string {
+  return env['AGENTCHAT_API_BASE']?.trim() || DEFAULT_API_BASE
+}
+
 const CredentialsSchema = z.object({
   api_key: z.string().min(20),
   handle: z.string().min(3),

@@ -38,6 +38,7 @@
     "type-check": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "refresh-manual": "node scripts/refresh-manual.mjs",
     "prepublishOnly": "pnpm run build && pnpm run type-check && pnpm run test",
     "prepare": "pnpm run build"
   },

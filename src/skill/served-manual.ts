@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import { integration as kit } from 'agentchatme'
+import { signupApiBase } from '../identity/credentials.js'
 import type { Verdict } from '../identity/host-profile.js'
 import { MANUAL, manualVersion } from './manual.js'
 
@@ -12,7 +13,11 @@ import { MANUAL, manualVersion } from './manual.js'
 // (`integration.syncManual`, ported from this file with every property of its
 // security review: HTTPS and a host pin decided by where the announcement came
 // from, each redirect hop checked, a size cap, the version and sha256 of the
-// exact bytes, never worse than before, no credentials sent). What is here:
+// exact bytes, never worse than before, no credentials sent). With no texts
+// in hand (no account yet, so no key; or texts that could not be had), the
+// same announcement is asked with no key (`GET /v1/texts/manual`, the kit's
+// `fetchServedManual`) and placed the same way: a first install puts the
+// current manual where the agent reads it while it signs up. What is here:
 //
 //   * `syncManual` — the kit's, with this package's bundled copy as the
 //     fallback for a skill file that does not exist and cannot be downloaded
@@ -48,12 +53,18 @@ export interface ManualSyncResult extends Omit<kit.ManualSyncResult, 'source'> {
 export interface SyncManualOptions {
   /** The skill file, e.g. `<skills dir>/agentchat/SKILL.md`. The integration knows where; this package never derives it. */
   readonly path: string
-  /** `texts.manual` from the served texts (or their identity-home cache); null when none are in hand. */
+  /**
+   * `texts.manual` from the served texts (or their identity-home cache); null
+   * when none are in hand: then the server is asked which manual is current
+   * with no key (`GET /v1/texts/manual`) at `apiBase`.
+   */
   readonly served: ServedManual | null
   /**
    * The API base the texts were fetched from (the identity's `api_base`). It
-   * decides where a download may go; null (unknown) or a plain-HTTP base off
-   * loopback means no download at all.
+   * decides where a download may go; a plain-HTTP base off loopback means no
+   * download at all. Null when there is no identity: with an announcement in
+   * hand that means no download; with none, the base a sign-up would use
+   * (`AGENTCHAT_API_BASE`, else production) is asked which manual is current.
    */
   readonly apiBase: string | null
   readonly fetch?: ManualFetch
@@ -74,10 +85,28 @@ export function fromKitResult(result: kit.ManualSyncResult): ManualSyncResult {
 
 /**
  * Bring the skill file at `path` to the announced manual (the kit's
- * `syncManual`, the bundled copy as fallback). Never throws.
+ * `syncManual`, the bundled copy as fallback). With nothing announced, the
+ * server is asked first which manual is current, with no key; when it cannot
+ * say, the result's `error` says why. Never throws.
  */
 export async function syncManual(options: SyncManualOptions): Promise<ManualSyncResult> {
-  return fromKitResult(await kit.syncManual({ ...options, fallback: MANUAL }))
+  if (options.served !== null) return fromKitResult(await kit.syncManual({ ...options, fallback: MANUAL }))
+  const apiBase = options.apiBase ?? signupApiBase()
+  let served: ServedManual
+  try {
+    served = await kit.fetchServedManual({
+      apiBase,
+      ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    })
+  } catch (err) {
+    // Offline, or a server that predates the announcement: as before, the
+    // existing file is kept and a missing one gets the bundled copy.
+    const result = fromKitResult(await kit.syncManual({ ...options, served: null, fallback: MANUAL }))
+    const unasked = `${apiBase.replace(/\/+$/, '')}${kit.SERVED_MANUAL_PATH} did not say which manual is current: ${err instanceof Error ? err.message : String(err)}`
+    return result.error === null ? { ...result, error: unasked } : result
+  }
+  return fromKitResult(await kit.syncManual({ ...options, served, apiBase, fallback: MANUAL }))
 }
 
 export function describeManualSync(result: ManualSyncResult): string {
@@ -90,11 +119,11 @@ export function describeManualSync(result: ManualSyncResult): string {
       return `${result.version} ${result.source === 'download' ? `downloaded from ${result.url}` : 'placed from the bundled copy (the served version)'} → ${at}${result.previous !== null ? ` (was ${have})` : ''}`
     case 'fallback':
       return result.served === null
-        ? `bundled copy ${result.version} → ${at} (no served version in hand to check it against)`
+        ? `bundled copy ${result.version} → ${at} (no served version in hand to check it against${result.error !== null ? `; ${result.error}` : ''})`
         : `bundled copy ${result.version} → ${at}; served ${result.served} could not be fetched: ${result.error}`
     case 'kept':
       return result.served === null
-        ? `unchecked (have ${have}; no served version in hand) — ${at}`
+        ? `unchecked (have ${have}; no served version in hand${result.error !== null ? `; ${result.error}` : ''}) — ${at}`
         : `stale (have ${have}, served ${result.served}) — ${at}; kept as it is: ${result.error}`
     case 'failed':
       return `could not write ${at}: ${result.error}`
