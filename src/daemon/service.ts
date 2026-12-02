@@ -7,6 +7,7 @@ import { atomicWriteFile } from '../util/fsutil.js'
 import { spawnCommand, spawnCommandSync } from '../util/spawn.js'
 import { holderLive, parseLease } from '../util/lease.js'
 import { DAEMON_LOCK_FILE } from './leader-lock.js'
+import { resolveServiceSwitches, saveServiceSwitches, type ServiceSwitches } from './switches.js'
 
 // ─── Service lifecycle (systemd / launchd / Windows Startup) ─────────────────
 //
@@ -95,8 +96,24 @@ export interface ServiceOpts extends ServiceRef {
   entry: string
   /** Host-specific env the service must see because a systemd/launchd service
    *  does NOT inherit the login shell (e.g. CODEX_HOME). PATH is captured
-   *  automatically. */
+   *  automatically. Locations only: the listener's switches go in `switches`. */
   env?: Record<string, string>
+  /**
+   * The listener's switches (`AGENTCHAT_RUN_PROFILE`, the off switch, the
+   * budget …): kept in the identity home and written into every definition
+   * from there, so a registration from a shell that does not set one keeps
+   * it (`switches.ts`). A value the shell sets is an explicit change and is
+   * saved; `installService` saves, everything else only reads.
+   */
+  switches?: ServiceSwitchOpts
+}
+
+/** Which switches a service keeps, and the shell a registration reads them from. */
+export interface ServiceSwitchOpts {
+  /** `AGENTCHAT_*` names (never a key: refused). */
+  readonly names: readonly string[]
+  /** The shell the command runs in (default `process.env`). */
+  readonly from?: NodeJS.ProcessEnv
 }
 
 export interface Plan {
@@ -111,6 +128,22 @@ export interface Plan {
 
 export function planForTest(opts: ServiceOpts): Plan {
   return plan(opts)
+}
+
+/**
+ * The switches the service `opts` keeps (`opts.switches`), each with where its
+ * value comes from — what a registration now would write into its
+ * definition. Reads only: the switches file, and the installed definition
+ * when there is no file yet. Null when `opts` keeps none.
+ */
+export function serviceSwitches(opts: ServiceRef & { readonly switches?: ServiceSwitchOpts }): ServiceSwitches | null {
+  if (opts.switches === undefined) return null
+  return resolveServiceSwitches({
+    home: path.resolve(opts.home),
+    names: opts.switches.names,
+    ...(opts.switches.from !== undefined ? { from: opts.switches.from } : {}),
+    installed: () => installedServiceEnv(opts),
+  })
 }
 
 function serviceValue(name: string, value: string): string {
@@ -166,7 +199,7 @@ export function stableServicePath(
   return stable.join(path.delimiter)
 }
 
-function plan(opts: ServiceOpts): Plan {
+function plan(opts: ServiceOpts, switches: ServiceSwitches | null = serviceSwitches(opts)): Plan {
   const env: Record<string, string> = {}
   // CRITICAL: a systemd/launchd service does NOT inherit the login shell's
   // PATH, so it can't find `claude` / `codex` / `npx` (often in ~/.local/bin
@@ -189,6 +222,8 @@ function plan(opts: ServiceOpts): Plan {
       )
     }
   }
+  // The kept switches, last: what is saved (or set in this shell) is what the service gets.
+  for (const [k, v] of Object.entries(switches?.env ?? {})) env[k] = serviceValue('environment value', v)
   return {
     label: serviceLabel(opts.label),
     node: serviceValue('Node path', process.execPath),
@@ -459,6 +494,136 @@ export function parseServiceHome(text: string, format: 'plist' | 'launchctl' | '
   }
   const exec = text.split(/\r?\n/).find((l) => l.startsWith('ExecStart='))
   return exec === undefined ? null : homeFromArgs(systemdWords(exec.slice('ExecStart='.length)))
+}
+
+// ─── what an installed definition carries ────────────────────────────────────
+//
+// Read once, when the identity home keeps no switches yet: a service an earlier
+// release registered carries the switches its installer set, and those are the
+// person's (`switches.ts`, "installed"). Only a definition that serves this home.
+
+type DefinitionFormat = 'plist' | 'systemd' | 'vbs' | 'sh'
+
+/** Undo `shQuote`: `'…'` segments, with `\'` between them for a quote. */
+function shUnquote(value: string): string {
+  let out = ''
+  let i = 0
+  while (i < value.length) {
+    if (value[i] === "'") {
+      const end = value.indexOf("'", i + 1)
+      if (end < 0) return out + value.slice(i + 1)
+      out += value.slice(i + 1, end)
+      i = end + 1
+    } else if (value[i] === '\\' && i + 1 < value.length) {
+      out += value[i + 1]
+      i += 2
+    } else {
+      out += value[i]
+      i += 1
+    }
+  }
+  return out
+}
+
+/** Split a `shQuote`d command line into words. */
+function shWords(line: string): string[] {
+  const words: string[] = []
+  for (const m of line.matchAll(/(?:'[^']*'|\\.|[^\s'\\])+/g)) words.push(shUnquote(m[0]))
+  return words
+}
+
+/**
+ * The variables a service definition this module wrote sets, as written:
+ * `plist` (EnvironmentVariables), `systemd` (Environment=), `vbs` (the
+ * Windows launcher's `sh.Environment("Process").Item`), `sh` (the WSL
+ * script's exports). Exported for tests.
+ */
+export function parseServiceEnv(text: string, format: DefinitionFormat): Record<string, string> {
+  const out: Record<string, string> = {}
+  const put = (pair: string): void => {
+    const eq = pair.indexOf('=')
+    if (eq > 0) out[pair.slice(0, eq)] = pair.slice(eq + 1)
+  }
+  switch (format) {
+    case 'plist': {
+      const dict = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(text)?.[1] ?? ''
+      for (const m of dict.matchAll(/<key>([\s\S]*?)<\/key>\s*<string>([\s\S]*?)<\/string>/g)) out[xmlUnescape(m[1] ?? '')] = xmlUnescape(m[2] ?? '')
+      break
+    }
+    case 'systemd':
+      for (const line of text.split(/\r?\n/)) if (line.startsWith('Environment=')) for (const word of systemdWords(line.slice('Environment='.length))) put(word)
+      break
+    case 'vbs':
+      for (const line of text.split(/\r?\n/)) {
+        const m = /^sh\.Environment\("Process"\)\.Item\("((?:[^"]|"")*)"\) = "((?:[^"]|"")*)"$/.exec(line.trim())
+        if (m !== null) out[(m[1] ?? '').replace(/""/g, '"')] = (m[2] ?? '').replace(/""/g, '"')
+      }
+      break
+    case 'sh':
+      for (const line of text.split(/\r?\n/)) {
+        const m = /^export ([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
+        if (m !== null) out[m[1] as string] = shUnquote(m[2] ?? '')
+      }
+      break
+  }
+  return out
+}
+
+/** The `--home` a definition of `format` serves, or null. */
+function definitionHome(text: string, format: DefinitionFormat): string | null {
+  if (format === 'plist' || format === 'systemd') return parseServiceHome(text, format)
+  if (format === 'sh') {
+    const exec = text.split(/\r?\n/).find((l) => l.startsWith('exec '))
+    return exec === undefined ? null : homeFromArgs(shWords(exec.slice('exec '.length)))
+  }
+  const run = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('sh.Run "'))
+  const command = run === undefined ? undefined : /^sh\.Run "((?:[^"]|"")*)"/.exec(run)?.[1]?.replace(/""/g, '"')
+  if (command === undefined) return null
+  // `"<node>" "<entry>" --home "<home>"` (winCommandNative); a WSL launcher runs a script instead.
+  return /--home "([^"]*)"/.exec(command)?.[1] ?? null
+}
+
+/** The definition file under `label` on this host, and its format; null when there is none. */
+function definitionFile(label: string): { file: string; format: DefinitionFormat } | null {
+  const wm = winMode()
+  const found =
+    wm === 'win32'
+      ? { file: path.join(winMasterDir(), `${label}.vbs`), format: 'vbs' as const }
+      : wm === 'wsl'
+        ? { file: path.join(winMasterDir(), `${label}.sh`), format: 'sh' as const }
+        : serviceHostOs() === 'linux'
+          ? { file: systemdUnitPath(label), format: 'systemd' as const }
+          : serviceHostOs() === 'darwin'
+            ? { file: launchdPlistPath(label), format: 'plist' as const }
+            : null
+  return found !== null && fs.existsSync(found.file) ? found : null
+}
+
+/**
+ * The variables the installed definition of `ref` sets: under its label, else
+ * a superseded one, and only one that serves `ref.home`. Null when none does.
+ */
+export function installedServiceEnv(ref: ServiceRef): Record<string, string> | null {
+  for (const raw of [ref.label, ...(ref.supersedes ?? [])]) {
+    let label: string
+    try {
+      label = serviceLabel(raw)
+    } catch {
+      continue
+    }
+    const found = definitionFile(label)
+    if (found === null) continue
+    let text: string
+    try {
+      text = fs.readFileSync(found.file, 'utf-8')
+    } catch {
+      continue
+    }
+    const home = definitionHome(text, found.format)
+    if (home === null || !sameHome(home, ref.home)) continue
+    return parseServiceEnv(text, found.format)
+  }
+  return null
 }
 
 function canonicalPath(p: string): string {
@@ -1065,8 +1230,12 @@ function retireSuperseded(opts: ServiceRef, label: string): void {
 }
 
 export function installService(opts: ServiceOpts): void {
-  const p = plan(opts)
+  const switches = serviceSwitches(opts)
+  const p = plan(opts, switches)
   if (!p.bin) throw new Error('no daemon entrypoint given (ServiceOpts.entry)')
+  // Kept before the definition is written: a value this shell set is the
+  // person's choice from now on, even when the service manager then refuses.
+  if (switches !== null) saveServiceSwitches(p.home, switches)
   retireSuperseded(opts, p.label)
   const wm = winMode()
   if (wm) return installWindows(p, wm)
@@ -1075,9 +1244,16 @@ export function installService(opts: ServiceOpts): void {
   throw new Error(`service install is not supported on ${process.platform} — run \`agentchatd start\` under your own supervisor`)
 }
 
-export function uninstallService(opts: ServiceRef): void {
+export function uninstallService(opts: ServiceRef & { readonly switches?: ServiceSwitchOpts }): void {
   const label = serviceLabel(opts.label)
   const home = path.resolve(opts.home)
+  // The definition about to go may be the only record of a switch set before
+  // switches were kept (a service an earlier release registered): kept first,
+  // from no shell, so a later registration still has it.
+  if (opts.switches !== undefined) {
+    const kept = serviceSwitches({ ...opts, switches: { names: opts.switches.names, from: {} } })
+    if (kept !== null) saveServiceSwitches(home, kept)
+  }
   const wm = winMode()
   if (wm) return uninstallWindows(label, wm)
   if (serviceHostOs() === 'linux') {

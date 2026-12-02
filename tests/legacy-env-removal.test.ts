@@ -34,7 +34,7 @@ const LEGACY: readonly LegacyEnv[] = [
     replacement: INTEGRATION_ENV,
     removal: INTEGRATION_ENV_LEGACY_REMOVAL,
     remove:
-      'INTEGRATION_ENV_LEGACY / INTEGRATION_ENV_LEGACY_REMOVAL and the legacy branch of integrationDisabledBy (src/integration/profile.ts), the warning in src/integration/run.ts, their exports in src/index.ts, and the README sentence; then drop this entry',
+      'INTEGRATION_ENV_LEGACY / INTEGRATION_ENV_LEGACY_REMOVAL and the legacy branch of integrationDisabledBy (src/integration/profile.ts), the warning in src/integration/run.ts, their exports in src/index.ts, and the README sentence; before that, carry a kept AGENTCHAT_DOORBELL=off (service-switches.json, and an installed definition adopted from) over as AGENTCHAT_INTEGRATION=off, or an integration switched off under the old name turns on; then drop this entry',
   },
 ]
 

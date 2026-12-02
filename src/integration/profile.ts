@@ -160,6 +160,16 @@ export function resolveRunProfile(env: NodeJS.ProcessEnv = process.env): RunProf
   return isRunProfile(raw) ? raw : FALLBACK_RUN_PROFILE
 }
 
+/**
+ * `AGENTCHAT_RUN_PROFILE=<raw> names no profile: read as answer` for a value
+ * `resolveRunProfile` reads as the fallback; null for a profile (or blank).
+ */
+export function describeRunProfileValue(raw: string): string | null {
+  const value = raw.trim().toLowerCase()
+  if (value.length === 0 || isRunProfile(value)) return null
+  return `${RUN_PROFILE_ENV}=${raw.trim()} names no profile: read as ${FALLBACK_RUN_PROFILE}`
+}
+
 /** The one switch: `AGENTCHAT_INTEGRATION=off` holds no socket and starts no run. Tools and manual stay. */
 export const INTEGRATION_ENV = 'AGENTCHAT_INTEGRATION'
 /**
