@@ -47,6 +47,16 @@ export const FULL_PROFILE_LINE = 'your agent can do on this computer what you ca
  * runtime is the caller's to name (this engine names none); without it, the
  * line names none either.
  */
+/**
+ * Said once, by the registration that moves an install which never chose a
+ * profile onto this release's default: `reply runs: was own (the previous
+ * default), now full. To keep own: <keep>` (`keep`: the command, with the
+ * switch set, that stays on it).
+ */
+export function defaultProfileMovedLine(was: string, keep: string): string {
+  return `reply runs: was ${was} (the previous default), now ${DEFAULT_RUN_PROFILE}. To keep ${was}: ${keep}`
+}
+
 export function ownProfileLine(runtimeLabel?: string | null): string {
   const settings = runtimeLabel !== undefined && runtimeLabel !== null && runtimeLabel.trim().length > 0 ? `your own ${runtimeLabel.trim()} permission settings` : 'your own permission settings'
   return `reply runs use ${settings}, with anything that would ask refused`

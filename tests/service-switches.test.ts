@@ -25,6 +25,7 @@ import {
   keptSetting,
   resolveServiceSwitches,
   saveServiceSwitches,
+  registrationNotes,
   SERVICE_SWITCHES_FILE,
   serviceSwitchesPath,
   switchReading,
@@ -155,6 +156,41 @@ describe('the saved file', () => {
     expect(body.version).toBe(1)
     expect(Object.keys(body.switches)).toEqual(['AGENTCHAT_RUN_PROFILE'])
     expect(fs.readFileSync(file, 'utf-8')).not.toContain('ac_live_')
+  })
+
+  it('a value that means nothing any more (a former default work folder) is read as unset, said in `dropped`, and taken out of the file once', () => {
+    const names = [...NAMES, 'AGENTCHAT_RUN_CWD']
+    const former = (name: string, value: string): boolean => name === 'AGENTCHAT_RUN_CWD' && value === '/old/default'
+    saveServiceSwitches(home, resolveServiceSwitches({ home, names, from: { AGENTCHAT_RUN_CWD: '/old/default', AGENTCHAT_RUN_PROFILE: 'work' } }))
+    expect(savedFile().switches['AGENTCHAT_RUN_CWD']).toMatchObject({ value: '/old/default' })
+    const kept = resolveServiceSwitches({ home, names, from: {}, dropped: former })
+    expect(kept.env).toEqual({ AGENTCHAT_RUN_PROFILE: 'work' })
+    expect(kept.dropped).toEqual([{ name: 'AGENTCHAT_RUN_CWD', value: '/old/default', source: 'saved' }])
+    expect(switchReading(kept, 'AGENTCHAT_RUN_CWD')).toMatchObject({ value: null, source: 'default' })
+    saveServiceSwitches(home, kept)
+    expect(Object.keys(savedFile().switches)).toEqual(['AGENTCHAT_RUN_PROFILE'])
+    // Once: nothing left to drop.
+    expect(resolveServiceSwitches({ home, names, from: {}, dropped: former }).dropped).toEqual([])
+    // A folder of the person's own choosing is kept as it is.
+    saveServiceSwitches(home, resolveServiceSwitches({ home, names, from: { AGENTCHAT_RUN_CWD: '/my/folder' }, dropped: former }))
+    expect(resolveServiceSwitches({ home, names, from: {}, dropped: former }).env['AGENTCHAT_RUN_CWD']).toBe('/my/folder')
+  })
+
+  it('registrationNotes: a default that moved is said only for an install that never chose; a dropped value is said with where it came from', () => {
+    const names = [...NAMES, 'AGENTCHAT_RUN_CWD']
+    const formerDefault = (before: string): string | null => (before.startsWith('0.8') ? 'own' : before.startsWith('0.5') ? 'answer' : null)
+    const keep = (was: string): string => `AGENTCHAT_RUN_PROFILE=${was} x daemon install`
+    const none = resolveServiceSwitches({ home, names, from: {} })
+    expect(registrationNotes({ before: '0.8.4', switches: none, formerDefault, keep })).toEqual(['reply runs: was own (the previous default), now full. To keep own: AGENTCHAT_RUN_PROFILE=own x daemon install'])
+    expect(registrationNotes({ before: '0.5.3', switches: none, formerDefault, keep })[0]).toContain('was answer (the previous default), now full')
+    expect(registrationNotes({ before: '0.9.0', switches: none, formerDefault, keep })).toEqual([])
+    expect(registrationNotes({ before: null, switches: none, formerDefault, keep })).toEqual([])
+    // A profile chosen (here, in this shell) is never announced as moved.
+    expect(registrationNotes({ before: '0.8.4', switches: resolveServiceSwitches({ home, names, from: { AGENTCHAT_RUN_PROFILE: 'own' } }), formerDefault, keep })).toEqual([])
+    const dropped = resolveServiceSwitches({ home, names, from: { AGENTCHAT_RUN_CWD: '/old', AGENTCHAT_RUN_PROFILE: 'work' }, dropped: (n, v) => n === 'AGENTCHAT_RUN_CWD' && v === '/old' })
+    expect(registrationNotes({ before: '0.9.0', switches: dropped, formerDefault, keep })).toEqual([
+      "AGENTCHAT_RUN_CWD=/old not kept: it names a work folder earlier releases used by default, so runs start in each agent's own folder (~/agentchat-agents/<handle>)",
+    ])
   })
 
   it('a key or secret is never a switch: asking to keep one throws', () => {

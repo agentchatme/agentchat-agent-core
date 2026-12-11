@@ -138,8 +138,30 @@ describe('integration status file', () => {
     expect(formatIntegrationStatus(sample({ texts: { source: 'cache', fetched_at: new Date(Date.now() - 86_400_000 * 2).toISOString(), version: '1', manual_version: '2.1.2' } })).join('\n')).toContain(
       'texts: from the identity-home cache (v1, manual 2.1.2, fetched 2 day(s) ago',
     )
-    expect(formatIntegrationStatus(sample({ texts: { source: 'none', fetched_at: null, version: null, manual_version: null } })).join('\n')).toContain('texts: not fetched yet')
+    expect(formatIntegrationStatus(sample({ texts: { source: 'none', fetched_at: null, version: null, manual_version: null } })).join('\n')).toContain('texts: not fetched yet (GET /v1/texts unreachable')
     expect(formatIntegrationStatus(sample({ texts: null })).join('\n')).toContain('texts: not fetched yet')
+  })
+
+  it('a daemon that never started serving (stopped at its start gate) never asked for the texts: says that, not "unreachable"', () => {
+    const lines = formatIntegrationStatus(sample({ socket: 'idle', texts: null, last_error: 'claude: claude is not signed in (run `claude` once and sign in)' })).join('\n')
+    expect(lines).toContain('texts: not fetched yet — the daemon has not started serving (claude: claude is not signed in')
+    expect(lines).not.toContain('unreachable')
+  })
+
+  it('the profile line is the runner\'s own words when it gave them (runtime-aware: root, a runtime without a file tool)', () => {
+    const line = formatIntegrationStatus(sample({ profile: 'full', profile_line: "runs as root: Claude Code doesn't allow its bypass mode for root" }))
+      .find((l) => l.includes('profile:'))
+    expect(line).toBe("  profile: full (fake) — runs as root: Claude Code doesn't allow its bypass mode for root")
+  })
+
+  it('re-wake: "connecting" until the socket is up; what the server offers once it is', () => {
+    const rewake = (over: Partial<IntegrationStatus>): string | undefined => formatIntegrationStatus(sample(over)).find((l) => l.includes('re-wake'))
+    expect(rewake({ socket: 'connecting', capabilities: null })).toBe('  re-wake: not known yet — the socket is connecting')
+    // A status written by the last connection, read while the next one connects: still not known.
+    expect(rewake({ socket: 'reconnecting', capabilities: ['ack'] })).toBe('  re-wake: not known yet — the socket is connecting')
+    expect(rewake({ socket: 'ready', capabilities: ['ack', 'heartbeat', 'rewake'] })).toContain('re-wake: the server wakes this agent again')
+    expect(rewake({ socket: 'ready', capabilities: ['ack', 'heartbeat'] })).toContain('re-wake: not offered by this server')
+    expect(rewake({ socket: 'off', capabilities: null })).toBeUndefined()
   })
 
   it('shows a refused key as socket blocked with the close as the last error', () => {

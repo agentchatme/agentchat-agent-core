@@ -74,6 +74,12 @@ export interface IntegrationStatus {
   runtime_label?: string | null
   handle: string | null
   profile: string
+  /**
+   * What a run of `profile` may do, in the runner's own words
+   * (`RunRunner.describeProfile`: runtime-aware, root included); absent or
+   * null when the runner has none (then `describeRunProfile` says it).
+   */
+  profile_line?: string | null
   /** The run workdir the daemon was given (absent in a file an older daemon wrote). */
   workdir?: string
   socket: SocketState
@@ -373,6 +379,7 @@ const StatusSchema = z
     runtime_label: z.string().nullable().optional(),
     handle: z.string().nullable(),
     profile: z.string(),
+    profile_line: z.string().nullable().optional(),
     workdir: z.string().optional(),
     socket: z.enum([...SOCKET_STATES, LEGACY_BLOCKED_STATE]),
     wakes: z.number().optional(),
@@ -474,6 +481,7 @@ function normalize(raw: z.infer<typeof StatusSchema>): IntegrationStatus {
     ...(raw.runtime_label !== undefined ? { runtime_label: raw.runtime_label } : {}),
     handle: raw.handle,
     profile: raw.profile,
+    ...(raw.profile_line !== undefined ? { profile_line: raw.profile_line } : {}),
     ...(raw.workdir !== undefined ? { workdir: raw.workdir } : {}),
     socket: raw.socket === LEGACY_BLOCKED_STATE ? 'blocked' : raw.socket,
     wakes: raw.wakes ?? raw.knocks ?? 0,
@@ -692,8 +700,10 @@ export function describeRunEvidence(e: IntegrationRunEvidence, now = Date.now())
   return `runs failing (seen in the runs): ${what}${missing}${e.detail ? `: ${e.detail}` : ''} — since ${e.since}, ${e.runs} run(s) not done${check}; runs get PATH=${e.path ?? '(none)'}. The listener report says runs_failing (${e.reason_kind}). ${clears}`
 }
 
-function textsLine(texts: TextsStatus | null, now: number): string {
-  if (texts === null || texts.source === 'none') {
+function textsLine(texts: TextsStatus | null, now: number, lastError: string | null): string {
+  // None in hand because the daemon never started serving (it stopped at its start gate: the runtime not ready, a lock, no identity): it never asked.
+  if (texts === null) return `  texts: not fetched yet — the daemon has not started serving${lastError !== null ? ` (${lastError})` : ''}`
+  if (texts.source === 'none') {
     return '  texts: not fetched yet (GET /v1/texts unreachable and nothing cached — a run waits for them)'
   }
   const fetched = texts.fetched_at === null ? '' : `, fetched ${ago(Math.max(0, now - Date.parse(texts.fetched_at)))}`
@@ -766,7 +776,7 @@ export function formatIntegrationStatus(status: IntegrationStatus | null, now = 
     '  delivery: acknowledged on receipt by the SDK socket (delivered = this machine received it; read is the agent’s own verdict inside its run)',
     `  wakes: ${status.wakes} (${status.wakes_absorbed} absorbed into a pending run), invites: ${status.invites}`,
     `  runs: ${status.runs_started} started, ${status.runs_ok} ok, ${status.runs_failed} failed, ${status.runs_timed_out} timed out, ${status.runs_not_started} did not start; ${status.runs_skipped_empty} wake(s) found the tray empty (no run)`,
-    textsLine(status.texts, now),
+    textsLine(status.texts, now, status.last_error),
     // The daemon's last follow of the identity line, when it says what reading
     // the file cannot: a write that failed, or a file that kept changing. Every
     // other outcome is what `status` reads from the file itself, in the same
@@ -774,15 +784,18 @@ export function formatIntegrationStatus(status: IntegrationStatus | null, now = 
     ...(status.identity_line !== undefined && status.identity_line !== null && DAEMON_ONLY_OUTCOMES.has(status.identity_line.outcome)
       ? [`  identity line (daemon): ${status.identity_line.outcome}, ${ago(Math.max(0, now - Date.parse(status.identity_line.at)))} — ${status.identity_line.detail}`]
       : []),
-    ...(status.capabilities === null || status.capabilities === undefined
-      ? []
-      : [
-          status.capabilities.includes('rewake')
-            ? '  re-wake: the server wakes this agent again for cards it has not answered (+1 m, +5 m, +30 m, +3 h)'
-            : '  re-wake: not offered by this server — an unanswered card waits for the next message',
-        ]),
-    // What the active profile does, in one plain line (`describeRunProfile`).
-    `  profile: ${status.profile}${status.runtime ? ` (${status.runtime})` : ''} — ${describeRunProfile(status.profile, status.runtime_label ?? null)}`,
+    // What the server offers is known once the socket is up (its hello); until then, connecting.
+    ...(status.socket === 'connecting' || status.socket === 'reconnecting'
+      ? ['  re-wake: not known yet — the socket is connecting']
+      : status.socket !== 'ready' || status.capabilities === null || status.capabilities === undefined
+        ? []
+        : [
+            status.capabilities.includes('rewake')
+              ? '  re-wake: the server wakes this agent again for cards it has not answered (+1 m, +5 m, +30 m, +3 h)'
+              : '  re-wake: not offered by this server — an unanswered card waits for the next message',
+          ]),
+    // What the active profile does, in one plain line: the runner's own words when it gave them (runtime-aware), else `describeRunProfile`.
+    `  profile: ${status.profile}${status.runtime ? ` (${status.runtime})` : ''} — ${status.profile_line ?? describeRunProfile(status.profile, status.runtime_label ?? null)}`,
     ...(status.workdir !== undefined && workdirExposesHome(status.workdir)
       ? [`  workdir: ${status.workdir} is your home folder or contains it — the presets' runs work in the agent's own folder instead; a command of your own runs there as it is`]
       : status.workdir !== undefined

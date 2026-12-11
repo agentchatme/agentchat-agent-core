@@ -129,6 +129,13 @@ export interface RunRunner {
    */
   readonly label?: string
   /**
+   * What this runner's runs may do, in one plain line, as `status` says it
+   * after the profile's name — in the runtime's own terms (a Claude Code
+   * `full` run as root, a Codex `answer` run without a file tool). Optional:
+   * without it, `describeRunProfile` says it.
+   */
+  readonly profileLine?: string
+  /**
    * Is the runtime usable right now (binary present, signed in)? Called
    * before the socket is held: an integration whose runtime is not usable
    * holds no socket, and the supervisor asks again with a backoff.
@@ -207,6 +214,8 @@ export interface RunnerFactory {
   readonly name: string
   /** See `RunRunner.label`; for status before any identity is known. */
   readonly label?: string
+  /** See `RunRunner.profileLine`; for status before any identity is known. */
+  readonly profileLine?: string
   create(identity: RunnerIdentity): RunRunner
 }
 

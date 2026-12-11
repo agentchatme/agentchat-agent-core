@@ -78,6 +78,8 @@ export interface Preset {
    * listener's; absent, the lines are those of the default profile.
    */
   describeMcp(ctx: { readonly home: string; readonly apiBase: string; readonly env?: NodeJS.ProcessEnv; readonly profile?: RunProfile }): string[]
+  /** What a listener's run of `profile` may do, in one plain line: the same words its runner's `profileLine` says. */
+  describeProfile(profile: string): string
   /** Variables a service must capture for this runtime (where it keeps its config, when relocated). */
   readonly serviceEnv: readonly string[]
   /** Whether the run can read files under the identity home (decides how the manual is pointed to). */

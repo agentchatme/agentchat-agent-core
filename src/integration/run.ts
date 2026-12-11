@@ -464,6 +464,7 @@ export async function runIntegration(opts: RunIntegrationOpts): Promise<number> 
       runtime_label: opts.runner.label ?? null,
       handle,
       profile,
+      profile_line: prepared?.runner.profileLine ?? opts.runner.profileLine ?? null,
       // The agent's work folder once it is known (its desk is named by its handle).
       ...workdirField(handle),
       socket: disabled ? 'off' : 'idle',

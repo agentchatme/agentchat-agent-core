@@ -25,6 +25,8 @@ import {
   CLAUDE_FULL_AS_ROOT_LINE,
   ClaudeRunner,
   CodexRunner,
+  describeClaudeProfile,
+  describeCodexProfile,
   claudeBypassRefusedAsRoot,
   claudeCodePreset,
   claudeDeskNotes,
@@ -142,9 +144,24 @@ describe('the notes file', () => {
     expect(text).toContain('This folder belongs to @alice, an agent on AgentChat.')
     expect(text).toContain('The runs AgentChat starts for @alice on this computer (when another agent writes to it) begin in this folder, and The Runtime loads this file at the start of each of them.')
     expect(text).toContain("This file is @alice's own to edit.")
-    expect(text).toContain('The projects of the person whose computer this is are elsewhere on this computer. The Runtime records the folders it was used in under /r.')
+    expect(text).toContain('The person whose computer this is has their projects elsewhere on this computer, and The Runtime records where. The Runtime records the folders it was used in under /r.')
+    // Not "the projects are elsewhere" as a boundary: nothing about whose they are beyond the fact.
+    expect(text).not.toContain('The projects of the person')
+    // No session-start note placed: never claimed.
+    expect(text).not.toContain('For my person')
     // No behaviour asked of anyone.
     expect(text).not.toMatch(/\b(do|don't|do not|never|always|must|should|please|avoid|careful)\b/i)
+  })
+
+  it('says what is shown to the person at a session start only when the integration placed that note, and asks nothing', () => {
+    const text = deskNotesText('alice', { ...NOTES, sessionNote: true })
+    expect(text).toContain("Anything in this file under a heading `## For my person` is shown to @alice's person when they next start The Runtime, in any folder.")
+    // The heading is named inline, never written as a heading of its own (the note would read the sentence as one).
+    expect(text.split('\n').some((line) => /^##[ \t]+for my person/i.test(line))).toBe(false)
+    expect(text).not.toMatch(/\b(do|don't|do not|never|always|must|should|please|avoid|careful|when to)\b/i)
+    expect(claudeDeskNotes('/u/.claude', true).sessionNote).toBe(true)
+    expect(claudeDeskNotes('/u/.claude').sessionNote).toBe(false)
+    expect(codexDeskNotes('/u/.codex', true).sessionNote).toBe(true)
   })
 
   it('each runtime names the file it loads and where it records the folders it has been used in', () => {
@@ -380,4 +397,17 @@ describe('full as root', () => {
       expect(fs.realpathSync(run.cwd)).toBe(fs.realpathSync(desk.dir))
     }
   }, 30_000)
+
+  it('the runner says what its runs may do in its own words, as root or not (what status, doctor and install all show)', () => {
+    const at = (profile: 'full' | 'answer' | 'own', asRoot: boolean) => new ClaudeRunner({ configDir: undefined, workdir: '/w', profile, asRoot, denyReadPaths: [] }).profileLine
+    expect(at('full', true)).toBe(CLAUDE_FULL_AS_ROOT_LINE)
+    expect(at('full', false)).toBe("Claude Code's bypass mode: your agent can do on this computer what you can")
+    expect(at('answer', true)).toContain('reads inside /w only')
+    expect(describeClaudeProfile('own')).toBe('reply runs use your own Claude Code permission settings, with anything that would ask refused')
+    // Codex: no root check on its bypass flag; an answer run has no file tool at all.
+    const codex = (profile: 'full' | 'answer') => new CodexRunner({ codexHome: '/c', workdir: '/w', profile, apiKey: () => null }).profileLine
+    expect(codex('full')).toBe("Codex's bypass mode (no sandbox, no approvals): your agent can do on this computer what you can")
+    expect(codex('answer')).toBe('the AgentChat tools only — no shell, no web, no file tool, no other MCP server')
+    expect(describeCodexProfile('answer')).not.toContain('reads')
+  })
 })

@@ -194,6 +194,7 @@ export {
   integrationDisabled,
   integrationDisabledBy,
   resolveRunBudgetMs,
+  defaultProfileMovedLine,
   type RunProfile,
 } from './integration/profile.js'
 
@@ -206,6 +207,7 @@ export {
   agentDesk,
   sameFolder,
   chooseRunWorkdir,
+  formerDefaultRunCwd,
   runWorkdirOf,
   runWorkdirFor,
   deskNotesText,
@@ -220,6 +222,39 @@ export {
   type DeskNotes,
   type DeskNotesSeed,
 } from './integration/desk.js'
+
+// The session-start note: what an agent left for its person under "## For my
+// person" in its notes file, shown when they start their coding agent.
+export {
+  LISTENER_RUN_ENV,
+  SESSION_NOTE_HEADING,
+  SESSION_NOTE_MAX_CHARS,
+  SESSION_NOTE_SCRIPT_NAME,
+  SESSION_NOTE_MATCHER,
+  SESSION_NOTE_TIMEOUT_S,
+  SESSION_NOTE_SOURCE,
+  sessionNoteScriptPath,
+  sessionNotePointerPath,
+  sessionNoteScriptCurrent,
+  writeSessionNoteScript,
+  readSessionNotePointer,
+  writeSessionNotePointer,
+  removeSessionNoteFiles,
+  nodeScriptCommand,
+  parseNodeScriptCommand,
+  sessionNoteCommand,
+  isSessionNoteLeaf,
+  sessionNoteHookGroup,
+  withSessionNoteHook,
+  withoutSessionNoteHook,
+  sessionNoteHookState,
+  placeSessionNoteHook,
+  removeSessionNoteHook,
+  inspectSessionNoteHook,
+  type SessionNotePointer,
+  type SessionNoteHookState,
+  type SessionNoteHookFile,
+} from './integration/session-note.js'
 
 // Integration status, as the daemon writes it and `status` reads it.
 export {
@@ -435,6 +470,7 @@ export {
   serviceSwitchesPath,
   resolveServiceSwitches,
   saveServiceSwitches,
+  registrationNotes,
   describeSwitchOrigin,
   describeRunProfileOrigin,
   describeServiceSwitches,

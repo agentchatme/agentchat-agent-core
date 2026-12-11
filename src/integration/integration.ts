@@ -613,6 +613,7 @@ export class Integration {
       runtime_label: this.options.runner.label ?? null,
       handle: this.options.cfg.handle,
       profile: this.options.profile,
+      profile_line: this.options.runner.profileLine ?? null,
       workdir: this.options.cfg.workdir,
       standby: null,
       runs_failing: this.runsFailing,

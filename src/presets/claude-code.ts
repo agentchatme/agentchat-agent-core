@@ -3,7 +3,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { clientHeadersOf } from '../client-identity.js'
 import { hostedMcpUrl } from '../integration/mcp-probe.js'
-import { workdirExposesHome, type RunProfile } from '../integration/profile.js'
+import { FULL_PROFILE_LINE, ownProfileLine, workdirExposesHome, type RunProfile } from '../integration/profile.js'
 import { agentDesk, prepareDesk, sameFolder, type AgentDesk, type DeskNotes } from '../integration/desk.js'
 import type { RunOutcome, RunPreflight, RunPreflightOptions, RunRequest, RunRunner } from '../integration/runner.js'
 import { spawnRun } from '../integration/spawn-run.js'
@@ -462,6 +462,26 @@ export function claudeBypassRefusedAsRoot(platform: NodeJS.Platform = process.pl
 /** What a `full` run is, said where the profile is shown, when `claudeBypassRefusedAsRoot()`. */
 export const CLAUDE_FULL_AS_ROOT_LINE = "runs as root: Claude Code doesn't allow its bypass mode for root, so runs edit, use the shell and the web without asking"
 
+/**
+ * What a Claude Code run of `profile` may do, in one plain line: the words
+ * `status`, `doctor` and the install output all say after the profile's name
+ * (the runner's `profileLine`). `asRoot` (default: this process) decides a
+ * `full` run's (`CLAUDE_FULL_AS_ROOT_LINE`); `workdir` names where an
+ * `answer` run reads.
+ */
+export function describeClaudeProfile(profile: string, opts: { readonly asRoot?: boolean; readonly workdir?: string } = {}): string {
+  switch (profile) {
+    case 'full':
+      return (opts.asRoot ?? claudeBypassRefusedAsRoot()) ? CLAUDE_FULL_AS_ROOT_LINE : `Claude Code's bypass mode: ${FULL_PROFILE_LINE}`
+    case 'own':
+      return ownProfileLine('Claude Code')
+    case 'work':
+      return 'the AgentChat tools plus the web, edits and shell in the work folder, with anything else that would ask refused'
+    default:
+      return `the AgentChat tools and reads inside ${opts.workdir ?? "the run's work folder"} only — no web, no shell, no other MCP server, no CLAUDE.md, memory or hooks`
+  }
+}
+
 export interface ClaudeRunArgOptions {
   /** `AGENTCHAT_RUN_MAX_BUDGET_USD`: stop the run once estimated spend reaches this (print mode only). */
   readonly maxBudgetUsd?: string | undefined
@@ -822,6 +842,12 @@ export interface ClaudeRunnerOptions {
    * its notes file (`CLAUDE.md`) is written on first use.
    */
   readonly desk?: AgentDesk
+  /**
+   * The integration placed its session-start hook (`session-note.ts`): the
+   * desk's notes say that what the agent writes there under
+   * `SESSION_NOTE_HEADING` is shown to its person.
+   */
+  readonly sessionNote?: boolean
   readonly profile: RunProfile
   /** Paths every run's file tools are denied: the key store (identity home, the user-scope MCP state). */
   readonly denyReadPaths: readonly string[]
@@ -881,8 +907,9 @@ export function claudeFormerWorkdirs(configDirOverride: string | undefined): str
  * records the folders it has been used in (sessions.md, "Where transcripts
  * are stored").
  */
-export function claudeDeskNotes(configDirOverride: string | undefined): DeskNotes {
+export function claudeDeskNotes(configDirOverride: string | undefined, sessionNote = false): DeskNotes {
   return {
+    sessionNote,
     file: 'CLAUDE.md',
     // The same agent served by Codex before: its notes there do not make this desk used.
     others: ['AGENTS.md'],
@@ -905,6 +932,11 @@ export class ClaudeRunner implements RunRunner {
     this.command = options.command ?? 'claude'
   }
 
+  /** What its runs may do, as `status` says it (`describeClaudeProfile`, as root or not). */
+  get profileLine(): string {
+    return describeClaudeProfile(this.options.profile, { asRoot: this.options.asRoot ?? claudeBypassRefusedAsRoot(), workdir: this.workdir() })
+  }
+
   /**
    * Where this runner's runs work: the configured workdir, except that no run
    * works in the home folder or above it — it gets the agent's desk (or,
@@ -924,7 +956,7 @@ export class ClaudeRunner implements RunRunner {
   private prepareWorkdir(): string | null {
     const desk = this.options.desk
     if (desk !== undefined && sameFolder(this.workdir(), desk.dir)) {
-      const prepared = prepareDesk(desk, claudeDeskNotes(this.options.configDir))
+      const prepared = prepareDesk(desk, claudeDeskNotes(this.options.configDir, this.options.sessionNote === true))
       if (!prepared.ok) return prepared.detail
       if (prepared.seed?.outcome === 'written') log.info(`wrote ${prepared.seed.file}, the desk's notes file (Claude Code loads it in every run that starts there; never written again)`)
       if (prepared.seed?.outcome === 'failed' && !this.warnedNotes) {
@@ -1170,6 +1202,9 @@ export function claudeMcpConfigPath(home: string): string {
 
 export const claudeCodePreset: Preset = {
   name: CLAUDE_CODE_PRESET,
+  describeProfile(profile) {
+    return describeClaudeProfile(profile)
+  },
   describeMcp({ home, apiBase, profile }) {
     return [
       `--mcp-config ${claudeMcpConfigPath(home)} (owner-only): ${CLAUDE_MCP_SERVER_NAME} → ${hostedMcpUrl(apiBase)}, Authorization: Bearer <this home's key>, X-AgentChat-Client: claude-code`,

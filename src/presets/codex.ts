@@ -3,7 +3,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { clientHeadersOf } from '../client-identity.js'
 import { hostedMcpUrl } from '../integration/mcp-probe.js'
-import { workdirExposesHome, type RunProfile } from '../integration/profile.js'
+import { FULL_PROFILE_LINE, ownProfileLine, workdirExposesHome, type RunProfile } from '../integration/profile.js'
 import { agentDesk, prepareDesk, sameFolder, type AgentDesk, type DeskNotes } from '../integration/desk.js'
 import type { RunOutcome, RunPreflight, RunPreflightOptions, RunRequest, RunRunner } from '../integration/runner.js'
 import { killProcessTree, redactDiagnostic, spawnRun } from '../integration/spawn-run.js'
@@ -443,6 +443,12 @@ export interface CodexRunnerOptions {
    * notes file (`AGENTS.md`) is written on first use.
    */
   readonly desk?: AgentDesk
+  /**
+   * The integration placed its session-start hook (`session-note.ts`): the
+   * desk's notes say that what the agent writes there under
+   * `SESSION_NOTE_HEADING` is shown to its person.
+   */
+  readonly sessionNote?: boolean
   readonly profile: RunProfile
   /** The agent's key, read per run (a credential change between runs is followed). Null: none is set. */
   readonly apiKey: () => string | null
@@ -498,8 +504,9 @@ export function codexFormerWorkdirs(codexHome: string): string[] {
  * session's `session_meta.cwd`, and the `[projects."<path>"]` entries its
  * config.toml keeps for folders the person trusted.
  */
-export function codexDeskNotes(codexHome: string): DeskNotes {
+export function codexDeskNotes(codexHome: string, sessionNote = false): DeskNotes {
   return {
+    sessionNote,
     file: 'AGENTS.md',
     // The same agent served by Claude Code before: its notes there do not make this desk used.
     others: ['CLAUDE.md'],
@@ -672,9 +679,32 @@ function codexListingKey(files: readonly string[], parts: readonly string[]): st
   return [...parts, ...stats].join('\u0001')
 }
 
+/**
+ * What a Codex run of `profile` may do, in one plain line: the words
+ * `status`, `doctor` and the install output all say after the profile's name
+ * (the runner's `profileLine`). Codex's bypass flag has no root check, so a
+ * `full` run is the same as root or not.
+ */
+export function describeCodexProfile(profile: string): string {
+  switch (profile) {
+    case 'full':
+      return `Codex's bypass mode (no sandbox, no approvals): ${FULL_PROFILE_LINE}`
+    case 'own':
+      return ownProfileLine('Codex')
+    case 'work':
+      return 'the workspace-write sandbox, never asking'
+    default:
+      return 'the AgentChat tools only — no shell, no web, no file tool, no other MCP server'
+  }
+}
+
 export class CodexRunner implements RunRunner {
   readonly name = 'codex'
   readonly label = 'Codex'
+  /** What its runs may do, as `status` says it (`describeCodexProfile`). */
+  get profileLine(): string {
+    return describeCodexProfile(this.options.profile)
+  }
   private readonly command: string
   private warnedHome = false
   private warnedNotes = false
@@ -705,7 +735,7 @@ export class CodexRunner implements RunRunner {
   private prepareWorkdir(): string | null {
     const desk = this.options.desk
     if (desk !== undefined && sameFolder(this.workdir(), desk.dir)) {
-      const prepared = prepareDesk(desk, codexDeskNotes(this.options.codexHome))
+      const prepared = prepareDesk(desk, codexDeskNotes(this.options.codexHome, this.options.sessionNote === true))
       if (!prepared.ok) return prepared.detail
       if (prepared.seed?.outcome === 'written') log.info(`wrote ${prepared.seed.file}, the desk's notes file (Codex loads it in every run that starts there; never written again)`)
       if (prepared.seed?.outcome === 'failed' && !this.warnedNotes) {
@@ -1046,6 +1076,9 @@ export function agentchatTableKeys(configToml: string): string[] | null {
 
 export const codexPreset: Preset = {
   name: CODEX_PRESET,
+  describeProfile(profile) {
+    return describeCodexProfile(profile)
+  },
   describeMcp({ home, apiBase, env = process.env, profile }) {
     const file = path.join(codexHomeFrom(env), 'config.toml')
     let own: string[] | null = null

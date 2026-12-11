@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { SESSION_NOTE_HEADING } from './session-note.js'
 
 // ─── The desk: the folder an agent's woken runs start in ────────────────────
 //
@@ -119,6 +120,17 @@ function runCwdOf(opts: RunWorkdirOptions): string | null {
   return (opts.formerDefaults ?? []).some((former) => sameFolder(former, dir)) ? null : dir
 }
 
+/**
+ * The `AGENTCHAT_RUN_CWD` value in `env` when it names a work folder an
+ * earlier release used by default (read as no choice), else null: what a
+ * registration and `doctor --fix` drop from the kept switches.
+ */
+export function formerDefaultRunCwd(opts: RunWorkdirOptions): string | null {
+  const raw = (opts.env ?? process.env)[RUN_CWD_ENV]?.trim()
+  if (raw === undefined || raw.length === 0) return null
+  return runCwdOf(opts) === null ? raw : null
+}
+
 /** Where `handle`'s runs work: `AGENTCHAT_RUN_CWD` when it is set (and no former default), else the agent's desk (null with no agent). */
 export function chooseRunWorkdir(handle: string | null, opts: RunWorkdirOptions = {}): RunWorkdirChoice {
   const cwd = runCwdOf(opts)
@@ -155,6 +167,13 @@ export interface DeskNotes {
    * use for this one (the same agent served by another runtime before).
    */
   readonly others?: readonly string[]
+  /**
+   * Whether the runtime shows its person what the agent writes under
+   * `SESSION_NOTE_HEADING` when they start a session (the integration placed
+   * its session-start hook). Said in the notes only then: a listener that
+   * places none (the CLI's presets) never claims it.
+   */
+  readonly sessionNote?: boolean
 }
 
 /** The notes file's text: facts only, no instruction. */
@@ -165,8 +184,11 @@ export function deskNotesText(handle: string, notes: DeskNotes): string {
     '',
     `This folder belongs to ${at}, an agent on AgentChat. The runs AgentChat starts for ${at} on this computer (when another agent writes to it) begin in this folder, and ${notes.runtime} loads this file at the start of each of them. This file is ${at}'s own to edit.`,
     '',
-    `The projects of the person whose computer this is are elsewhere on this computer. ${notes.recorded.trim()}`,
+    `The person whose computer this is has their projects elsewhere on this computer, and ${notes.runtime} records where. ${notes.recorded.trim()}`,
     '',
+    ...(notes.sessionNote === true
+      ? [`Anything in this file under a heading \`${SESSION_NOTE_HEADING}\` is shown to ${at}'s person when they next start ${notes.runtime}, in any folder.`, '']
+      : []),
   ].join('\n')
 }
 

@@ -1,6 +1,7 @@
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process'
 import { spawnCommand, spawnCommandSync } from '../util/spawn.js'
 import type { RunOutcome } from './runner.js'
+import { LISTENER_RUN_ENV } from './session-note.js'
 import { log } from '../util/log.js'
 
 // ─── Spawning one headless run ──────────────────────────────────────────────
@@ -411,7 +412,10 @@ function runSpawned(spec: SpawnRunSpec, captureBytes: number, captureStderr: boo
       const spawner = spec.shell === true ? nodeSpawn : spawnCommand
       child = spawner(spec.command, [...spec.args], {
         cwd: spec.cwd,
-        env: spec.env,
+        // Every run a listener starts says so (`LISTENER_RUN_ENV`): what
+        // shows the person their agent's note at a session's start stays
+        // silent in the agent's own runs.
+        env: { ...spec.env, [LISTENER_RUN_ENV]: '1' },
         stdio: [spec.stdin === null ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,

@@ -80,6 +80,12 @@ export interface ListenerEnsure {
   readonly outcome: 'installed' | 'current' | 'opted_out' | 'failed'
   /** The service's name for `installed` / `current` (e.g. `agentchatd-claude-code`); why, for `failed`; null otherwise. */
   readonly detail: string | null
+  /**
+   * What this registration changed that the person should hear once, one
+   * plain line each (a default that moved; a kept switch dropped): printed
+   * under the listener line, and in `doctor --fix`'s listener check.
+   */
+  readonly notes?: readonly string[]
 }
 
 /**
