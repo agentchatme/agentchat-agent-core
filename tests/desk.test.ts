@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -22,7 +22,7 @@ import {
 import { resolveDaemonConfig } from '../src/daemon/config.js'
 import { writeCredentials } from '../src/identity/credentials.js'
 import {
-  CLAUDE_ROOT_BYPASS_NOTE,
+  CLAUDE_FULL_AS_ROOT_LINE,
   ClaudeRunner,
   CodexRunner,
   claudeBypassRefusedAsRoot,
@@ -31,6 +31,7 @@ import {
   claudeFormerWorkdirs,
   claudeMcpConfigPath,
   claudeProjectsDirFor,
+  claudeRunArgs,
   codexDeskNotes,
   codexFormerWorkdirs,
   codexPreset,
@@ -258,6 +259,7 @@ describe('a run in the desk', () => {
       workdir: desk.dir,
       desk,
       profile: 'full',
+      asRoot: false,
       denyReadPaths: [home],
       answerMcp: { file: claudeMcpConfigPath(home), apiBase: 'https://api.example', apiKey: () => KEY },
       env: withFake(fake, { AGENTCHAT_API_KEY: KEY }),
@@ -314,12 +316,64 @@ describe('a run in the desk', () => {
 })
 
 describe('full as root', () => {
-  it('Claude Code refuses its bypass mode as root outside a sandbox it recognizes: said, never guessed on Windows', () => {
+  it('Claude Code refuses its bypass mode as root on Linux and macOS: that is what is checked, never guessed on Windows', () => {
     expect(claudeBypassRefusedAsRoot('linux', 0)).toBe(true)
     expect(claudeBypassRefusedAsRoot('darwin', 0)).toBe(true)
     expect(claudeBypassRefusedAsRoot('linux', 1000)).toBe(false)
     expect(claudeBypassRefusedAsRoot('win32', 0)).toBe(false)
     expect(claudeBypassRefusedAsRoot('linux', undefined)).toBe(false)
-    expect(CLAUDE_ROOT_BYPASS_NOTE).toContain('cannot be used with root/sudo privileges')
+    expect(CLAUDE_FULL_AS_ROOT_LINE).toBe("runs as root: Claude Code doesn't allow its bypass mode for root, so runs edit, use the shell and the web without asking")
+    expect(CLAUDE_FULL_AS_ROOT_LINE).not.toMatch(/warn|danger|careful|refus/i)
   })
+
+  const withFake = (fake: FakeRuntime, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
+    process.env['PATH'] = `${fake.binDir}${path.delimiter}${originalPath ?? ''}`
+    return { ...process.env, FAKE_RUNTIME_RECORD: fake.recordPath, CLAUDE_CONFIG_DIR: path.join(sandbox, '.claude'), ...extra }
+  }
+
+  it('a full run as root: acceptEdits with the shell, edits and the web pre-approved (as work), the user\'s MCP servers kept (as full), no bypass flag; not root: bypass mode', () => {
+    const asRoot = claudeRunArgs('full', { mcpConfigPath: '/h/m.json', appendSystemPromptFile: '/h/i.md', denyReadPaths: ['/h'], asRoot: true })
+    expect(asRoot).not.toContain('--dangerously-skip-permissions')
+    expect(asRoot.slice(asRoot.indexOf('--permission-mode'), asRoot.indexOf('--permission-mode') + 2)).toEqual(['--permission-mode', 'acceptEdits'])
+    expect(asRoot[asRoot.indexOf('--permission-prompts') + 1]).toBe('none')
+    expect(asRoot[asRoot.indexOf('--allowedTools') + 1]).toBe('mcp__agentchat__*,Read,Glob,Grep,WebSearch,WebFetch,Bash,Edit,Write,MultiEdit,NotebookEdit')
+    expect(asRoot[asRoot.indexOf('--allowedTools') + 1]).toBe(claudeRunArgs('work', { asRoot: true })[claudeRunArgs('work', { asRoot: true }).indexOf('--allowedTools') + 1])
+    // Kept as full: not strict, the identity line, the key-store deny rules.
+    expect(asRoot).toContain('--mcp-config')
+    expect(asRoot).not.toContain('--strict-mcp-config')
+    expect(asRoot[asRoot.indexOf('--append-system-prompt-file') + 1]).toBe('/h/i.md')
+    if (posix) expect(asRoot.at(-1)).toBe('Read(//h),Read(//h/**)')
+    const notRoot = claudeRunArgs('full', { mcpConfigPath: '/h/m.json', denyReadPaths: ['/h'], asRoot: false })
+    expect(notRoot).toContain('--dangerously-skip-permissions')
+    expect(notRoot).not.toContain('acceptEdits')
+    // The other profiles are the same as root or not.
+    for (const profile of ['own', 'answer', 'work'] as const) expect(claudeRunArgs(profile, { workdir: '/w', asRoot: true })).toEqual(claudeRunArgs(profile, { workdir: '/w', asRoot: false }))
+    // The default is decided from this process: the uid.
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(0)
+    try {
+      expect(claudeRunArgs('full').includes('--dangerously-skip-permissions')).toBe(process.platform === 'win32')
+    } finally {
+      uid.mockRestore()
+    }
+  })
+
+  it('a run as root, through the runner: the closest mode Claude Code allows, and nothing set to get past its root check', async () => {
+    const fake = installFakeClaude(sandbox)
+    const desk = agentDesk('alice', userHome)
+    const home = path.join(sandbox, 'identity')
+    fs.mkdirSync(home, { recursive: true })
+    for (const asRoot of [true, false]) {
+      const runner = new ClaudeRunner({ configDir: path.join(sandbox, '.claude'), workdir: desk.dir, desk, profile: 'full', asRoot, denyReadPaths: [home], env: withFake(fake) })
+      expect(await runner.preflight()).toEqual({ ok: true })
+      expect((await runner.start({ kind: 'wake', prompt: 'P', runId: `root-${asRoot}`, budgetMs: 20_000 })).state).toBe('ok')
+    }
+    const [root, user] = readFakeRuns(fake)
+    expect(root!.argv).not.toContain('--dangerously-skip-permissions')
+    expect(root!.argv).toContain('acceptEdits')
+    expect(user!.argv).toContain('--dangerously-skip-permissions')
+    for (const run of [root!, user!]) {
+      expect(run.env['IS_SANDBOX']).toBeUndefined()
+      expect(fs.realpathSync(run.cwd)).toBe(fs.realpathSync(desk.dir))
+    }
+  }, 30_000)
 })

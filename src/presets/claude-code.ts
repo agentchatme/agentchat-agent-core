@@ -98,9 +98,17 @@ import { withoutInheritedKey, withoutParentSession, type Preset, type PresetCont
 // servers, CLAUDE.md, memory and hooks as in their own sessions. Deny rules
 // still apply in bypass mode ("Deny rules block in every mode, including
 // `bypassPermissions`", permission-modes.md), so the key store stays denied to
-// the file tools. Claude Code refuses bypass mode as root or under sudo on
-// Linux and macOS outside a sandbox it recognizes (same page):
-// `claudeBypassRefusedAsRoot` says so where a profile is shown.
+// the file tools.
+//
+// As root. Claude Code refuses bypass mode as root or under sudo on Linux and
+// macOS ("--dangerously-skip-permissions cannot be used with root/sudo
+// privileges", same page; skipped only inside a sandbox it recognizes, which
+// is its decision, not one this preset can see). So a `full` run of a process
+// running as root (`claudeBypassRefusedAsRoot`) gets what Claude Code allows
+// there and is closest: `--permission-mode acceptEdits` with the shell, edits
+// and the web pre-approved (as `work`), the user's MCP servers kept (as
+// `full`). Nothing is set to get past Claude Code's own check. Decided in one
+// place, `claudeProfileArgs`; `CLAUDE_FULL_AS_ROOT_LINE` says it.
 //
 // The runtime check (`checkRuntime`, runtime-check.ts) is one `claude -p`
 // with a fixed prompt, the same binary and environment as the runs (no key in
@@ -174,6 +182,9 @@ export const WEB_TOOLS = ['WebSearch', 'WebFetch'] as const
 
 /** Built-in tools a `work` run additionally pre-approves. */
 export const WORK_TOOLS = ['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'] as const
+
+/** The `--allowedTools` of a `work` run, and of a `full` run as root: the AgentChat tools, the file tools, the web, the shell and edits. */
+const WORK_TOOL_RULES = [AGENTCHAT_TOOL_ALLOW, ...ANSWER_TOOLS, ...WEB_TOOLS, ...WORK_TOOLS].join(',')
 
 /**
  * Denied to every `answer` run by name, on top of `--tools` leaving them out:
@@ -400,8 +411,11 @@ export function workdirReadRules(workdir: string | undefined): string[] {
 /**
  * The flags for one run profile. `workdir` is the run's working directory:
  * `answer` scopes its file tools to it (absent, they get no allow rule at all).
+ * `asRoot`: whether Claude Code would refuse bypass mode for this process (see
+ * the header); a `full` run then gets acceptEdits with the shell, edits and
+ * the web pre-approved instead.
  */
-export function claudeProfileArgs(profile: RunProfile, workdir?: string): string[] {
+export function claudeProfileArgs(profile: RunProfile, workdir?: string, asRoot: boolean = claudeBypassRefusedAsRoot()): string[] {
   switch (profile) {
     // The agent itself: the user's own settings decide; AgentChat's tools are
     // pre-approved and nothing waits on a prompt (see the header).
@@ -422,16 +436,11 @@ export function claudeProfileArgs(profile: RunProfile, workdir?: string): string
       ]
     // The shell, edits and the web in the work folder.
     case 'work':
-      return [
-        '--permission-mode',
-        'acceptEdits',
-        '--permission-prompts',
-        'none',
-        '--allowedTools',
-        [AGENTCHAT_TOOL_ALLOW, ...ANSWER_TOOLS, ...WEB_TOOLS, ...WORK_TOOLS].join(','),
-      ]
+      return ['--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--allowedTools', WORK_TOOL_RULES]
     // The default: Claude Code's bypass mode, the agent able to do what its person can.
+    // As root Claude Code refuses it: the closest it allows there (see the header).
     case 'full':
+      if (asRoot) return ['--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--allowedTools', WORK_TOOL_RULES]
       return ['--dangerously-skip-permissions', '--permission-prompts', 'none', '--allowedTools', AGENTCHAT_TOOL_ALLOW]
   }
 }
@@ -442,18 +451,16 @@ function keepsUserMcpServers(profile: RunProfile): boolean {
 }
 
 /**
- * Whether Claude Code may refuse this process's `full` runs: it refuses bypass
- * mode as root or under sudo on Linux and macOS unless it recognizes a sandbox
- * (permission-modes.md). Said where the profile is shown; a run it refuses
- * fails with Claude Code's own line in its detail.
+ * Whether Claude Code refuses bypass mode for this process: it does as root or
+ * under sudo on Linux and macOS (permission-modes.md). A `full` run then gets
+ * the closest mode it allows (`claudeProfileArgs`).
  */
 export function claudeBypassRefusedAsRoot(platform: NodeJS.Platform = process.platform, uid: number | undefined = process.getuid?.()): boolean {
   return platform !== 'win32' && uid === 0
 }
 
-/** The line said with `full` when `claudeBypassRefusedAsRoot()`. */
-export const CLAUDE_ROOT_BYPASS_NOTE =
-  "this process runs as root, and Claude Code refuses its bypass mode as root or under sudo unless it recognizes a sandbox: if runs fail with \"cannot be used with root/sudo privileges\", run the listener as a normal user or choose another profile (AGENTCHAT_RUN_PROFILE=own)"
+/** What a `full` run is, said where the profile is shown, when `claudeBypassRefusedAsRoot()`. */
+export const CLAUDE_FULL_AS_ROOT_LINE = "runs as root: Claude Code doesn't allow its bypass mode for root, so runs edit, use the shell and the web without asking"
 
 export interface ClaudeRunArgOptions {
   /** `AGENTCHAT_RUN_MAX_BUDGET_USD`: stop the run once estimated spend reaches this (print mode only). */
@@ -474,6 +481,8 @@ export interface ClaudeRunArgOptions {
    * the run uses the user-scope server the integration registered.
    */
   readonly mcpConfigPath?: string | undefined
+  /** Whether Claude Code refuses bypass mode here (`claudeProfileArgs`); default `claudeBypassRefusedAsRoot()`. */
+  readonly asRoot?: boolean | undefined
   /**
    * A file whose text is appended to the system prompt (`--append-system-prompt-file`,
    * documented since 2.1.69): how every run is told its identity line — an
@@ -657,7 +666,7 @@ export function claudeRunArgs(profile: RunProfile, options: ClaudeRunArgOptions 
     // keep the user's other servers: the file's `agentchat` wins over theirs by name.
     ...(options.mcpConfigPath !== undefined ? ['--mcp-config', options.mcpConfigPath, ...(keepsUserMcpServers(profile) ? [] : ['--strict-mcp-config'])] : []),
     ...(options.appendSystemPromptFile !== undefined ? ['--append-system-prompt-file', options.appendSystemPromptFile] : []),
-    ...claudeProfileArgs(profile, options.workdir),
+    ...claudeProfileArgs(profile, options.workdir, options.asRoot ?? claudeBypassRefusedAsRoot()),
     // Last: the option is variadic and the prompt arrives on stdin, so there
     // is no positional for it to swallow.
     ...(deny.length > 0 ? ['--disallowedTools', deny.join(',')] : []),
@@ -834,6 +843,8 @@ export interface ClaudeRunnerOptions {
   /** Test seam: the binary to run. */
   readonly command?: string
   readonly env?: NodeJS.ProcessEnv
+  /** Test seam: whether Claude Code refuses bypass mode here; default `claudeBypassRefusedAsRoot()`. */
+  readonly asRoot?: boolean
 }
 
 /**
@@ -1026,6 +1037,7 @@ export class ClaudeRunner implements RunRunner {
 
   private argsFor(mcpConfigPath: string | undefined, appendSystemPromptFile: string | undefined): string[] {
     return claudeRunArgs(this.options.profile, {
+      ...(this.options.asRoot !== undefined ? { asRoot: this.options.asRoot } : {}),
       maxBudgetUsd: (this.options.env ?? process.env)['AGENTCHAT_RUN_MAX_BUDGET_USD'],
       workdir: this.workdir(),
       denyReadPaths: this.readDenyPaths(),

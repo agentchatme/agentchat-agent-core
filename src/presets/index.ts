@@ -61,7 +61,7 @@ export {
   claudeFormerWorkdirs,
   claudeDeskNotes,
   claudeBypassRefusedAsRoot,
-  CLAUDE_ROOT_BYPASS_NOTE,
+  CLAUDE_FULL_AS_ROOT_LINE,
   claudeManagedSettingsDir,
   claudeSettingsFilesGrantingDirectories,
   claudeExtraDirectoriesGrant,

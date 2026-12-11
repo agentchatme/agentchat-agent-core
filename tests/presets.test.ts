@@ -81,7 +81,9 @@ describe('Claude Code flags (pinned: the integration and the listener share them
       '--permission-mode', 'acceptEdits', '--permission-prompts', 'none',
       '--allowedTools', 'mcp__agentchat__*,Read,Glob,Grep,WebSearch,WebFetch,Bash,Edit,Write,MultiEdit,NotebookEdit',
     ])
-    expect(claudeRunArgs('full', { workdir: '/w' })).toEqual(['-p', '--output-format', 'text', '--dangerously-skip-permissions', '--permission-prompts', 'none', '--allowedTools', 'mcp__agentchat__*'])
+    expect(claudeRunArgs('full', { workdir: '/w', asRoot: false })).toEqual(['-p', '--output-format', 'text', '--dangerously-skip-permissions', '--permission-prompts', 'none', '--allowedTools', 'mcp__agentchat__*'])
+    // As root Claude Code refuses bypass mode: the closest it allows (tests/desk.test.ts).
+    expect(claudeRunArgs('full', { workdir: '/w', asRoot: true })).toEqual(['-p', '--output-format', 'text', '--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--allowedTools', 'mcp__agentchat__*,Read,Glob,Grep,WebSearch,WebFetch,Bash,Edit,Write,MultiEdit,NotebookEdit'])
     for (const profile of ['own', 'answer', 'work', 'full'] as const) expect(claudeRunArgs(profile, { workdir: '/w' })).not.toContain('--no-session-persistence')
     // The runtime check alone keeps no session.
     expect(claudeRuntimeCheckArgs()).toContain('--no-session-persistence')
