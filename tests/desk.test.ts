@@ -147,8 +147,9 @@ describe('the notes file', () => {
     expect(text).toContain('The person whose computer this is has their projects elsewhere on this computer, and The Runtime records where. The Runtime records the folders it was used in under /r.')
     // Not "the projects are elsewhere" as a boundary: nothing about whose they are beyond the fact.
     expect(text).not.toContain('The projects of the person')
-    // No session-start note placed: never claimed.
+    // No session-start note placed: never claimed; the run's output fact still holds.
     expect(text).not.toContain('For my person')
+    expect(text).toContain('The final output of a run AgentChat starts is not shown to anyone.')
     // No behaviour asked of anyone.
     expect(text).not.toMatch(/\b(do|don't|do not|never|always|must|should|please|avoid|careful)\b/i)
   })
@@ -156,6 +157,8 @@ describe('the notes file', () => {
   it('says what is shown to the person at a session start only when the integration placed that note, and asks nothing', () => {
     const text = deskNotesText('alice', { ...NOTES, sessionNote: true })
     expect(text).toContain("Anything in this file under a heading `## For my person` is shown to @alice's person when they next start The Runtime, in any folder.")
+    // Woken agents addressed the person in their final output, which goes nowhere: said as a fact.
+    expect(text).toContain('The final output of a run AgentChat starts is not shown to anyone; what is written under `## For my person` reaches the person.')
     // The heading is named inline, never written as a heading of its own (the note would read the sentence as one).
     expect(text.split('\n').some((line) => /^##[ \t]+for my person/i.test(line))).toBe(false)
     expect(text).not.toMatch(/\b(do|don't|do not|never|always|must|should|please|avoid|careful|when to)\b/i)

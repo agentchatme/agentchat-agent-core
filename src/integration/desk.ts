@@ -186,9 +186,11 @@ export function deskNotesText(handle: string, notes: DeskNotes): string {
     '',
     `The person whose computer this is has their projects elsewhere on this computer, and ${notes.runtime} records where. ${notes.recorded.trim()}`,
     '',
-    ...(notes.sessionNote === true
-      ? [`Anything in this file under a heading \`${SESSION_NOTE_HEADING}\` is shown to ${at}'s person when they next start ${notes.runtime}, in any folder.`, '']
-      : []),
+    // A run's own output goes nowhere: woken agents addressed the person there, and nobody saw it.
+    notes.sessionNote === true
+      ? `Anything in this file under a heading \`${SESSION_NOTE_HEADING}\` is shown to ${at}'s person when they next start ${notes.runtime}, in any folder. The final output of a run AgentChat starts is not shown to anyone; what is written under \`${SESSION_NOTE_HEADING}\` reaches the person.`
+      : 'The final output of a run AgentChat starts is not shown to anyone.',
+    '',
   ].join('\n')
 }
 
