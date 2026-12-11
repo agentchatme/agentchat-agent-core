@@ -103,6 +103,8 @@ export {
   codexFormerWorkdirs,
   codexDeskNotes,
   describeCodexProfile,
+  codexConfigSetsDeveloperInstructions,
+  codexDeveloperInstructionsArgs,
   codexServerNameAddressable,
   parseCodexMcpList,
   codexAgentchatExplicitAuth,

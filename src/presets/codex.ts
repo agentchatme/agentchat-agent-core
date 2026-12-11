@@ -414,6 +414,51 @@ export function codexMcpOverrideArgs(override: CodexMcpOverride): string[] {
 }
 
 /**
+ * `-c developer_instructions="<text>"`: a run's own developer instructions,
+ * a TOML basic string (the same quoting as the other `-c` values: no raw line
+ * break or quote reaches argv, which on Windows goes through cmd.exe). Codex
+ * adds the value as a developer message as it is (`core/src/context/
+ * developer_instructions.rs`, rust-v0.173.0: not trimmed), and printed it
+ * straight against the next block, so it ends with a line break.
+ */
+export function codexDeveloperInstructionsArgs(text: string): string[] {
+  return ['-c', `developer_instructions=${JSON.stringify(`${text.replace(/\s+$/, '')}\n`)}`]
+}
+
+/**
+ * Whether the person's own Codex config sets `developer_instructions`: a key
+ * line at the top level of `$CODEX_HOME/config.toml` (before its first
+ * table, or a dotted `profiles.<name>.developer_instructions`), or in any
+ * `[profiles.*]` table. Keys only, line by line; a file that cannot be read
+ * sets nothing. A run then never overrides it.
+ */
+export function codexConfigSetsDeveloperInstructions(codexHome: string): boolean {
+  let text: string
+  try {
+    text = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf-8')
+  } catch {
+    return false
+  }
+  const KEY = /^(?:developer_instructions|"developer_instructions"|'developer_instructions')\s*=/
+  let table: string | null = null
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (line === '' || line.startsWith('#')) continue
+    const header = /^\[\[?\s*(.+?)\s*\]\]?\s*(?:#.*)?$/.exec(line)
+    if (header !== null) {
+      table = header[1]!.replace(/\s*\.\s*/g, '.')
+      continue
+    }
+    if (table === null) {
+      if (KEY.test(line) || /^profiles\s*\.[^=]*\.\s*["']?developer_instructions["']?\s*=/.test(line)) return true
+    } else if ((table === 'profiles' || table.startsWith('profiles.')) && (KEY.test(line) || /^[^=]*\.\s*["']?developer_instructions["']?\s*=/.test(line))) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * The full argument list for one headless run. The prompt is NOT an argument:
  * the runner writes it to stdin and closes it. An argument cannot carry it on
  * Windows — npm installs codex as a `.cmd` shim, cross-spawn runs that through
@@ -453,8 +498,11 @@ export interface CodexRunnerOptions {
   /**
    * The notes file the integration's session-start hook shows the person,
    * while it is in place for this agent (`sessionNoteFileShown`), else null.
-   * Asked once per run: a run of a profile that can write files then ends its
-   * prompt's served text with `sessionNoteRunLine`. Absent: no line.
+   * Asked once per run: a run of a profile that can write files then gets
+   * `sessionNoteRunLine` as its developer instructions
+   * (`codexDeveloperInstructionsArgs`), or, where the person's config sets
+   * `developer_instructions`, right after the prompt's served text
+   * (`runNote`). Absent: no line.
    */
   readonly sessionNoteFile?: () => string | null
   readonly profile: RunProfile
@@ -711,14 +759,14 @@ export class CodexRunner implements RunRunner {
   readonly label = 'Codex'
   /** What its runs may do, as `status` says it (`describeCodexProfile`). */
   /**
-   * The run's line of facts (`RunRunner.runNote`): where its words reach the
-   * person, when the session-start note is in place. None for `answer`,
-   * whose runs cannot write a file.
+   * The line the engine adds right after the served text (`RunRunner.runNote`):
+   * only where the person's config sets `developer_instructions`, which a run
+   * never overrides; otherwise the line goes in as the run's developer
+   * instructions (`args`). None for `answer`, none without the note.
    */
   runNote(): string | null {
-    if (this.options.profile === 'answer') return null
-    const file = this.options.sessionNoteFile?.() ?? null
-    return file !== null && file.trim().length > 0 ? sessionNoteRunLine(file, this.label) : null
+    const note = this.sessionNote()
+    return note !== null && note.placement === 'prompt' ? note.line : null
   }
 
   get profileLine(): string {
@@ -799,10 +847,35 @@ export class CodexRunner implements RunRunner {
 
   /** The exact argv one run uses — exported for tests to pin per profile. An `answer` run adds `answerMcpDisables()` before the prompt. */
   args(): string[] {
-    const args = codexRunArgs(this.options.profile, { workdir: this.workdir(), ...(this.options.mcp !== undefined ? { mcp: this.options.mcp } : {}) })
-    if (this.options.mcp !== undefined || this.options.pinMcpUrl === undefined) return args
+    const base = codexRunArgs(this.options.profile, { workdir: this.workdir(), ...(this.options.mcp !== undefined ? { mcp: this.options.mcp } : {}) })
+    const pinned = this.options.mcp !== undefined || this.options.pinMcpUrl === undefined ? [] : codexPinnedUrlArgs(this.options.pinMcpUrl)
+    // The run's line of facts as its developer instructions, unless the person set their own (then `runNote`).
+    const note = this.sessionNote()
+    const instructions = note !== null && note.placement === 'developer_instructions' ? codexDeveloperInstructionsArgs(note.line) : []
+    if (pinned.length === 0 && instructions.length === 0) return base
     // The prompt stays the last positional.
-    return [...args.slice(0, -1), ...codexPinnedUrlArgs(this.options.pinMcpUrl), CODEX_PROMPT_FROM_STDIN]
+    return [...base.slice(0, -1), ...pinned, ...instructions, CODEX_PROMPT_FROM_STDIN]
+  }
+
+  /**
+   * The run's line of facts and where it goes: Codex's developer instructions
+   * (the prompt stays the served text, which the hosted tools, the skill file
+   * and the docs recognise by how it opens), or, where the person's
+   * `config.toml` sets `developer_instructions` (never overridden), right
+   * after the served text (`runNote`). Only while the integration's
+   * session-start note is in place for this agent; never for `answer`. A
+   * throw costs the line, never the run.
+   */
+  private sessionNote(): { line: string; placement: 'developer_instructions' | 'prompt' } | null {
+    if (this.options.profile === 'answer') return null
+    try {
+      const file = this.options.sessionNoteFile?.() ?? null
+      if (file === null || file.trim().length === 0) return null
+      return { line: sessionNoteRunLine(file, this.label), placement: codexConfigSetsDeveloperInstructions(this.options.codexHome) ? 'prompt' : 'developer_instructions' }
+    } catch (err) {
+      log.warn(`run note: the session-start note's file could not be told (${err instanceof Error ? err.message : String(err)}); the run starts without the line`)
+      return null
+    }
   }
 
   /**

@@ -852,8 +852,9 @@ export interface ClaudeRunnerOptions {
   /**
    * The notes file the integration's session-start hook shows the person,
    * while it is in place for this agent (`sessionNoteFileShown`), else null.
-   * Asked once per run: a run of a profile that can write files then ends its
-   * prompt's served text with `sessionNoteRunLine`. Absent: no line.
+   * Asked once per run: a run of a profile that can write files then gets
+   * `sessionNoteRunLine` in its appended system prompt, after its identity
+   * line. Absent: no line.
    */
   readonly sessionNoteFile?: () => string | null
   readonly profile: RunProfile
@@ -940,18 +941,34 @@ export class ClaudeRunner implements RunRunner {
     this.command = options.command ?? 'claude'
   }
 
-  /** What its runs may do, as `status` says it (`describeClaudeProfile`, as root or not). */
   /**
-   * The run's line of facts (`RunRunner.runNote`): where its words reach the
-   * person, when the session-start note is in place. None for `answer`,
-   * whose runs cannot write a file.
+   * Nothing for the engine to add to the prompt (`RunRunner.runNote`): a
+   * Claude Code run gets its line of facts in its appended system prompt
+   * instead (`sessionNoteLine`), so the prompt stays the served text, which
+   * the hosted tools, the skill file and the docs recognise by how it opens.
    */
   runNote(): string | null {
-    if (this.options.profile === 'answer') return null
-    const file = this.options.sessionNoteFile?.() ?? null
-    return file !== null && file.trim().length > 0 ? sessionNoteRunLine(file, this.label) : null
+    return null
   }
 
+  /**
+   * The run's line of facts for its appended system prompt: where its words
+   * reach the person, while the integration's session-start note is in place
+   * for this agent (`sessionNoteFile`). None for `answer`, whose runs cannot
+   * write a file. A throw costs the line, never the run.
+   */
+  private sessionNoteLine(): string | null {
+    if (this.options.profile === 'answer') return null
+    try {
+      const file = this.options.sessionNoteFile?.() ?? null
+      return file !== null && file.trim().length > 0 ? sessionNoteRunLine(file, this.label) : null
+    } catch (err) {
+      log.warn(`run note: the session-start note's file could not be told (${err instanceof Error ? err.message : String(err)}); the run starts without the line`)
+      return null
+    }
+  }
+
+  /** What its runs may do, as `status` says it (`describeClaudeProfile`, as root or not). */
   get profileLine(): string {
     return describeClaudeProfile(this.options.profile, { asRoot: this.options.asRoot ?? claudeBypassRefusedAsRoot(), workdir: this.workdir() })
   }
@@ -1165,8 +1182,11 @@ export class ClaudeRunner implements RunRunner {
     const unmade = this.prepareWorkdir()
     if (unmade !== null) return notStarted(unmade)
     const files = this.runFiles(request.runId)
-    // answer: it loads no CLAUDE.md. Every profile: whatever CLAUDE.md holds, the run is told who it is (a listener's agent is not the one there).
-    const identityFile = request.identityLine !== undefined ? files.identityFile : undefined
+    // The run's appended system prompt, one file and one flag: its identity line (answer: it loads no
+    // CLAUDE.md; every profile: whatever CLAUDE.md holds, the run is told who it is — a listener's agent
+    // is not the one there), then, while the session-start note is in place, its line of facts.
+    const systemText = [request.identityLine?.trim(), this.sessionNoteLine()].filter((part): part is string => part !== undefined && part !== null && part.length > 0).join('\n\n')
+    const identityFile = systemText.length > 0 ? files.identityFile : undefined
     const written: string[] = []
     const cleanup = (): void => {
       for (const file of written) fs.rmSync(file, { force: true })
@@ -1182,13 +1202,13 @@ export class ClaudeRunner implements RunRunner {
         return notStarted(`could not write the answer run's tool config ${files.mcpConfigPath}: ${err instanceof Error ? err.message : String(err)}`)
       }
     }
-    if (identityFile !== undefined && request.identityLine !== undefined) {
+    if (identityFile !== undefined) {
       try {
-        atomicWriteFile(identityFile, `${request.identityLine.trim()}\n`, 0o600)
+        atomicWriteFile(identityFile, `${systemText}\n`, 0o600)
         written.push(identityFile)
       } catch (err) {
         cleanup()
-        return notStarted(`could not write the run's identity line ${identityFile}: ${err instanceof Error ? err.message : String(err)}`)
+        return notStarted(`could not write the run's appended system prompt ${identityFile}: ${err instanceof Error ? err.message : String(err)}`)
       }
     }
     try {

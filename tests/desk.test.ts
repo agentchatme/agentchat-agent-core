@@ -27,6 +27,8 @@ import {
   CodexRunner,
   describeClaudeProfile,
   describeCodexProfile,
+  codexConfigSetsDeveloperInstructions,
+  codexDeveloperInstructionsArgs,
   claudeBypassRefusedAsRoot,
   claudeCodePreset,
   claudeDeskNotes,
@@ -333,6 +335,89 @@ describe('a run in the desk', () => {
     expect(run!.argv).toContain('--dangerously-bypass-approvals-and-sandbox')
     expect(run!.argv).not.toContain('--ephemeral')
   }, 20_000)
+
+  it('claude-code: the run line goes into the run\'s appended system prompt, after its identity line; the prompt stays the served text', async () => {
+    const fake = installFakeClaude(sandbox)
+    const desk = agentDesk('alice', userHome)
+    const home = path.join(sandbox, 'identity')
+    fs.mkdirSync(home, { recursive: true })
+    const mcp = path.join(home, 'presets', 'claude-code.mcp.json')
+    fs.mkdirSync(path.dirname(mcp), { recursive: true })
+    fs.writeFileSync(mcp, '{}')
+    const LINE = `Your final output in this run is shown to no one. What you write under \`## For my person\` in ${path.join(desk.dir, 'CLAUDE.md')} is shown to your person when they next start Claude Code.`
+    const runner = (profile: 'full' | 'answer', file: string | null, id: string) =>
+      new ClaudeRunner({ configDir: path.join(sandbox, '.claude'), workdir: desk.dir, desk, profile, denyReadPaths: [home], mcpConfigPath: mcp, sessionNoteFile: () => file, env: withFake(fake) }).start({ ...request, runId: id })
+    expect((await runner('full', path.join(desk.dir, 'CLAUDE.md'), 'sp-1')).state).toBe('ok')
+    expect((await runner('full', null, 'sp-2')).state).toBe('ok')
+    expect((await runner('answer', path.join(desk.dir, 'CLAUDE.md'), 'sp-3')).state).toBe('ok')
+    const [withNote, without, answer] = readFakeRuns(fake)
+    expect(withNote!.appendedSystemPrompt).toBe(`You are @alice on AgentChat.\n\n${LINE}\n`)
+    expect(without!.appendedSystemPrompt).toBe('You are @alice on AgentChat.\n')
+    expect(answer!.appendedSystemPrompt).toBe('You are @alice on AgentChat.\n')
+    // The prompt is the served text, exactly, in every case.
+    for (const run of [withNote!, without!, answer!]) expect(run.stdin).toBe('SERVED WAKE')
+    // A file that cannot be told costs the line, never the run.
+    const throwing = new ClaudeRunner({
+      configDir: path.join(sandbox, '.claude'),
+      workdir: desk.dir,
+      desk,
+      profile: 'full',
+      denyReadPaths: [home],
+      mcpConfigPath: mcp,
+      sessionNoteFile: () => {
+        throw new Error('no')
+      },
+      env: withFake(fake),
+    })
+    expect((await throwing.start({ ...request, runId: 'sp-4' })).state).toBe('ok')
+    expect(readFakeRuns(fake)[3]!.appendedSystemPrompt).toBe('You are @alice on AgentChat.\n')
+  }, 30_000)
+
+  it('codex: the run line goes in as the run\'s developer instructions; where the person\'s config sets its own, after the served text instead', async () => {
+    const fake = installFakeCodex(sandbox)
+    const codexHome = path.join(sandbox, '.codex')
+    fs.mkdirSync(codexHome, { recursive: true })
+    const desk = agentDesk('alice', userHome)
+    const notes = path.join(desk.dir, 'AGENTS.md')
+    const LINE = `Your final output in this run is shown to no one. What you write under \`## For my person\` in ${notes} is shown to your person when they next start Codex.`
+    const runner = (profile: 'full' | 'own' | 'work' | 'answer', file: string | null = notes) =>
+      new CodexRunner({ codexHome, workdir: desk.dir, desk, profile, apiKey: () => null, keyEnv: 'AGENTCHAT_API_KEY', pinMcpUrl: 'https://api.example/mcp', sessionNoteFile: () => file, env: withFake(fake) })
+    const instructions = (args: string[]): string | undefined => args.find((a) => a.startsWith('developer_instructions='))
+    for (const profile of ['full', 'own', 'work'] as const) {
+      const args = runner(profile).args()
+      expect(instructions(args)).toBe(`developer_instructions=${JSON.stringify(`${LINE}\n`)}`)
+      expect(args[args.indexOf(instructions(args)!) - 1]).toBe('-c')
+      expect(args.at(-1)).toBe('-')
+      expect(runner(profile).runNote()).toBeNull()
+    }
+    expect(instructions(runner('answer').args())).toBeUndefined()
+    expect(instructions(runner('full', null).args())).toBeUndefined()
+    // Through a run: in argv, never in the prompt.
+    expect((await runner('full').start({ ...request, runId: 'di-1' })).state).toBe('ok')
+    const [run] = readFakeRuns(fake)
+    expect(instructions(run!.argv)).toBe(`developer_instructions=${JSON.stringify(`${LINE}\n`)}`)
+    expect(run!.stdin).toBe('SERVED WAKE')
+    // The person's own developer_instructions, at the top level or in a profile: never overridden; the line goes after the served text.
+    const own = ['developer_instructions = "mine"\n[features]\nx = true\n', 'model = "o4"\n\n[profiles.work]\ndeveloper_instructions = """\nmine\n"""\n', 'profiles.fast.developer_instructions = "mine"\n']
+    for (const config of own) {
+      fs.writeFileSync(path.join(codexHome, 'config.toml'), config)
+      expect(codexConfigSetsDeveloperInstructions(codexHome)).toBe(true)
+      expect(instructions(runner('full').args())).toBeUndefined()
+      expect(runner('full').runNote()).toBe(LINE)
+      expect(runner('answer').runNote()).toBeNull()
+      expect(runner('full', null).runNote()).toBeNull()
+    }
+    // A key of that name in another table is not the person's developer instructions.
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), '[agents.reviewer]\ndeveloper_instructions = "theirs"\n')
+    expect(codexConfigSetsDeveloperInstructions(codexHome)).toBe(false)
+    expect(instructions(runner('full').args())).toBeDefined()
+  }, 30_000)
+
+  it('codex: a path with backslashes and quotes stays one TOML basic string in one argv entry, with no raw line break', () => {
+    const args = codexDeveloperInstructionsArgs('in C:\\Users\\a "b"\\AGENTS.md is shown.')
+    expect(args).toEqual(['-c', 'developer_instructions="in C:\\\\Users\\\\a \\"b\\"\\\\AGENTS.md is shown.\\n"'])
+    expect(args[1]).not.toMatch(/[\r\n]/)
+  })
 })
 
 describe('full as root', () => {
@@ -414,18 +499,10 @@ describe('full as root', () => {
     expect(describeCodexProfile('answer')).not.toContain('reads')
   })
 
-  it('a preset run says where its words reach the person when the integration\'s note is in place; none for answer, none without it', () => {
-    const claude = (profile: 'full' | 'own' | 'work' | 'answer', file?: string | null) =>
-      new ClaudeRunner({ configDir: undefined, workdir: '/w', profile, denyReadPaths: [], ...(file !== undefined ? { sessionNoteFile: () => file } : {}) }).runNote()
-    const LINE = 'Your final output in this run is shown to no one. What you write under `## For my person` in /d/CLAUDE.md is shown to your person when they next start Claude Code.'
-    for (const profile of ['full', 'own', 'work'] as const) expect(claude(profile, '/d/CLAUDE.md')).toBe(LINE)
-    expect(claude('answer', '/d/CLAUDE.md')).toBeNull()
-    expect(claude('full', null)).toBeNull()
-    expect(claude('full')).toBeNull()
-    const codex = (profile: 'full' | 'answer', file?: string | null) =>
-      new CodexRunner({ codexHome: '/c', workdir: '/w', profile, apiKey: () => null, ...(file !== undefined ? { sessionNoteFile: () => file } : {}) }).runNote()
-    expect(codex('full', '/d/AGENTS.md')).toBe('Your final output in this run is shown to no one. What you write under `## For my person` in /d/AGENTS.md is shown to your person when they next start Codex.')
-    expect(codex('answer', '/d/AGENTS.md')).toBeNull()
-    expect(codex('full')).toBeNull()
+  it('no preset adds to the prompt while the line has its own place: Claude Code never, Codex only where the person set developer_instructions', () => {
+    for (const profile of ['full', 'own', 'work', 'answer'] as const) {
+      expect(new ClaudeRunner({ configDir: undefined, workdir: '/w', profile, denyReadPaths: [], sessionNoteFile: () => '/d/CLAUDE.md' }).runNote()).toBeNull()
+    }
+    expect(new CodexRunner({ codexHome: path.join(sandbox, 'no-codex'), workdir: '/w', profile: 'full', apiKey: () => null, sessionNoteFile: () => '/d/AGENTS.md' }).runNote()).toBeNull()
   })
 })

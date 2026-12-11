@@ -700,7 +700,7 @@ export class Integration {
     } catch (err) {
       log.warn(`run pointer: the integration's pointer function threw (${err instanceof Error ? err.message : String(err)}); the run starts without the line`)
     }
-    // The runner's line of facts for this run (the session-start note's), right after the served text.
+    // The runner's line of facts for this run, right after the served text (only where it has no place of its own: a Codex config with its own developer_instructions).
     let note = ''
     try {
       note = this.options.runner.runNote?.() ?? ''
