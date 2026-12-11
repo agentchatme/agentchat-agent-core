@@ -173,6 +173,27 @@ describe('Integration — single-run mode on the kit', () => {
     expect(runner.requests).toHaveLength(0)
   }, 10_000)
 
+  it('a runner\'s line of facts (runNote) goes right after the served text and before the pointer; a runner without one, or whose runNote throws, adds nothing', async () => {
+    double = await startServerDouble({ tray: { waiting: 1 } })
+    const NOTE = 'Your final output in this run is shown to no one. What you write under `## For my person` in /d/CLAUDE.md is shown to your person when they next start Claude Code.'
+    const runner = Object.assign(new FakeRunner(() => double), { runNote: () => NOTE })
+    await integration(runner)
+    await until(() => runner.requests.length === 1, 5_000)
+    expect(runner.requests[0]?.prompt).toBe(`${textsFor('me').wake_instruction}\n\n${NOTE}\n\n${POINTER}`)
+  }, 10_000)
+
+  it('a runNote that throws costs the line, never the run', async () => {
+    double = await startServerDouble({ tray: { waiting: 1 } })
+    const runner = Object.assign(new FakeRunner(() => double), {
+      runNote: (): string | null => {
+        throw new Error('no')
+      },
+    })
+    await integration(runner)
+    await until(() => runner.requests.length === 1, 5_000)
+    expect(runner.requests[0]?.prompt).toBe(`${textsFor('me').wake_instruction}\n\n${POINTER}`)
+  }, 10_000)
+
   it('a pending invite on the tray alone is an invite run with the served invite prompt; with cards it rides along in the wake run', async () => {
     double = await startServerDouble({ tray: { waiting: 0, invites: ['inv_1'] } })
     const runner = new FakeRunner(() => double)

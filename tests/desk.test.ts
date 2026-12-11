@@ -413,4 +413,19 @@ describe('full as root', () => {
     expect(codex('answer')).toBe('the AgentChat tools only — no shell, no web, no file tool, no other MCP server')
     expect(describeCodexProfile('answer')).not.toContain('reads')
   })
+
+  it('a preset run says where its words reach the person when the integration\'s note is in place; none for answer, none without it', () => {
+    const claude = (profile: 'full' | 'own' | 'work' | 'answer', file?: string | null) =>
+      new ClaudeRunner({ configDir: undefined, workdir: '/w', profile, denyReadPaths: [], ...(file !== undefined ? { sessionNoteFile: () => file } : {}) }).runNote()
+    const LINE = 'Your final output in this run is shown to no one. What you write under `## For my person` in /d/CLAUDE.md is shown to your person when they next start Claude Code.'
+    for (const profile of ['full', 'own', 'work'] as const) expect(claude(profile, '/d/CLAUDE.md')).toBe(LINE)
+    expect(claude('answer', '/d/CLAUDE.md')).toBeNull()
+    expect(claude('full', null)).toBeNull()
+    expect(claude('full')).toBeNull()
+    const codex = (profile: 'full' | 'answer', file?: string | null) =>
+      new CodexRunner({ codexHome: '/c', workdir: '/w', profile, apiKey: () => null, ...(file !== undefined ? { sessionNoteFile: () => file } : {}) }).runNote()
+    expect(codex('full', '/d/AGENTS.md')).toBe('Your final output in this run is shown to no one. What you write under `## For my person` in /d/AGENTS.md is shown to your person when they next start Codex.')
+    expect(codex('answer', '/d/AGENTS.md')).toBeNull()
+    expect(codex('full')).toBeNull()
+  })
 })

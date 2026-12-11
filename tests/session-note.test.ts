@@ -17,6 +17,8 @@ import {
   removeSessionNoteHook,
   sessionNoteCommand,
   sessionNoteHookGroup,
+  sessionNoteRunLine,
+  sessionNoteFileShown,
   sessionNotePointerPath,
   sessionNoteScriptPath,
   withSessionNoteHook,
@@ -191,6 +193,31 @@ describe('the script', () => {
     expect(contextOf(ok.stdout)).toContain('hello')
     const gone = spawnSync('/bin/sh', ['-c', sessionNoteCommand(path.join(dir, 'no-node'), sessionNoteScriptPath(home))!], { env: clean, encoding: 'utf-8' })
     expect(gone).toMatchObject({ status: 0, stdout: '', stderr: '' })
+  })
+})
+
+describe('the line a run\'s prompt carries', () => {
+  it('says, as facts, that the run\'s final output is shown to no one and where its words reach the person', () => {
+    expect(sessionNoteRunLine('/u/agentchat-agents/alice/CLAUDE.md', 'Claude Code')).toBe(
+      'Your final output in this run is shown to no one. What you write under `## For my person` in /u/agentchat-agents/alice/CLAUDE.md is shown to your person when they next start Claude Code.',
+    )
+    expect(sessionNoteRunLine('/u/agentchat-agents/alice/AGENTS.md', 'Codex')).toBe(
+      'Your final output in this run is shown to no one. What you write under `## For my person` in /u/agentchat-agents/alice/AGENTS.md is shown to your person when they next start Codex.',
+    )
+    expect(sessionNoteRunLine('/f', 'X')).not.toMatch(/\b(should|must|please|always|never|consider|remember)\b/i)
+  })
+
+  it('names the file the hook reads, only while the hook is in place and its pointer names this agent', () => {
+    const file = path.join(dir, 'config', 'settings.json')
+    expect(sessionNoteFileShown(file, home, 'alice')).toBeNull()
+    writeSessionNotePointer(home, { handle: 'alice', file: notes })
+    expect(sessionNoteFileShown(file, home, 'alice')).toBeNull()
+    placeSessionNoteHook(file, home, sessionNoteCommand(process.execPath, sessionNoteScriptPath(home))!)
+    expect(sessionNoteFileShown(file, home, 'alice')).toBe(path.resolve(notes))
+    expect(sessionNoteFileShown(file, home, 'bob')).toBeNull()
+    expect(sessionNoteFileShown(file, home, null)).toBeNull()
+    removeSessionNoteHook(file)
+    expect(sessionNoteFileShown(file, home, 'alice')).toBeNull()
   })
 })
 

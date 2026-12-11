@@ -213,7 +213,7 @@ export function integrationDisabled(env: NodeJS.ProcessEnv = process.env): boole
  * conversations back until it ends (they wait their turn on the tray).
  */
 export const RUN_BUDGET_ENV = 'AGENTCHAT_RUN_BUDGET_MS'
-export const DEFAULT_RUN_BUDGET_MS = 60 * 60_000
+export const DEFAULT_RUN_BUDGET_MS = 50 * 60_000
 /** The most a run may be given (`AGENTCHAT_RUN_BUDGET_MS` above it is read as this). */
 export const MAX_RUN_BUDGET_MS = 2 * 60 * 60_000
 

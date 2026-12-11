@@ -59,6 +59,34 @@ export const SESSION_NOTE_TIMEOUT_S = 10
  */
 export const SESSION_NOTE_STATUS_MESSAGE = 'AgentChat: a note from your agent'
 
+/**
+ * The line of facts a run's prompt carries right after the served run text,
+ * where the integration's session-start note is in place: the run's own
+ * final output goes nowhere, and what reaches the person is the section of
+ * the notes file the hook reads (`notesFile`) — said where the agent reads it
+ * at the moment it matters, since the desk's notes say it at their end.
+ * `runtime`: the runtime's name for people (`Claude Code`, `Codex`). Facts
+ * only: nothing about when to use it.
+ */
+export function sessionNoteRunLine(notesFile: string, runtime: string): string {
+  return `Your final output in this run is shown to no one. What you write under \`${SESSION_NOTE_HEADING}\` in ${notesFile} is shown to your person when they next start ${runtime}.`
+}
+
+/**
+ * The notes file the session-start hook shows `handle`'s person, while the
+ * hook is in place in `hookFile` (`current`) and its pointer names this
+ * agent; null otherwise. What a runner's `runNote` names. Never throws.
+ */
+export function sessionNoteFileShown(hookFile: string, home: string, handle: string | null | undefined): string | null {
+  try {
+    if (handle === null || handle === undefined || inspectSessionNoteHook(hookFile, home).state !== 'current') return null
+    const pointer = readSessionNotePointer(home)
+    return pointer !== null && pointer.handle === handle ? pointer.file : null
+  } catch {
+    return null
+  }
+}
+
 export function sessionNoteScriptPath(home: string): string {
   return path.join(home, 'bin', SESSION_NOTE_SCRIPT_NAME)
 }

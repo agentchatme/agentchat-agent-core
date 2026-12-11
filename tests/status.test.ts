@@ -210,10 +210,10 @@ describe('profile and switches', () => {
     expect(integrationDisabled({})).toBe(false)
   })
 
-  it('the run budget defaults to 60 minutes and is bounded at 2 hours', () => {
-    expect(resolveRunBudgetMs({})).toBe(3_600_000)
+  it('the run budget defaults to 50 minutes (under the server\'s 60-minute delivered-unanswered rule) and is bounded at 2 hours', () => {
+    expect(resolveRunBudgetMs({})).toBe(50 * 60_000)
     expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: '120000' })).toBe(120_000)
-    expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: '5' })).toBe(3_600_000)
+    expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: '5' })).toBe(50 * 60_000)
     expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: String(10 * 3_600_000) })).toBe(2 * 3_600_000)
   })
 })

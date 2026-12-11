@@ -700,6 +700,13 @@ export class Integration {
     } catch (err) {
       log.warn(`run pointer: the integration's pointer function threw (${err instanceof Error ? err.message : String(err)}); the run starts without the line`)
     }
+    // The runner's line of facts for this run (the session-start note's), right after the served text.
+    let note = ''
+    try {
+      note = this.options.runner.runNote?.() ?? ''
+    } catch (err) {
+      log.warn(`run note: the runner's runNote threw (${err instanceof Error ? err.message : String(err)}); the run starts without the line`)
+    }
     let outcome: RunOutcome
     // A run under way says more than a re-check would: none starts its model
     // call meanwhile, and one under way stops for it.
@@ -711,8 +718,8 @@ export class Integration {
           kind,
           ...(conversationId !== undefined ? { conversationId } : {}),
           wake,
-          // No pointer, no trailing blank lines.
-          prompt: pointer.trim().length > 0 ? `${request.prompt}\n\n${pointer}` : request.prompt,
+          // The served text, then the runner's line, then the pointer; nothing empty, no trailing blank lines.
+          prompt: [request.prompt, note, pointer].filter((part, i) => i === 0 || part.trim().length > 0).join('\n\n'),
           runId,
           ...(identityLine !== undefined && identityLine.trim().length > 0 ? { identityLine } : {}),
           budgetMs,

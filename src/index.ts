@@ -234,6 +234,8 @@ export {
   SESSION_NOTE_TIMEOUT_S,
   SESSION_NOTE_STATUS_MESSAGE,
   SESSION_NOTE_SOURCE,
+  sessionNoteRunLine,
+  sessionNoteFileShown,
   sessionNoteScriptPath,
   sessionNotePointerPath,
   sessionNoteScriptCurrent,

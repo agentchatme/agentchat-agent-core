@@ -188,6 +188,15 @@ export interface RunRunner {
    * `signal` aborts. Never throws.
    */
   checkCommand?(options?: RunPreflightOptions): Promise<RunPreflight>
+  /**
+   * One line of facts for the next run's prompt, which the engine puts right
+   * after the served run text (before the manual pointer), or null for none:
+   * a preset whose integration placed the session-start note says where the
+   * run's words reach the person (`sessionNoteRunLine`). Asked once per run,
+   * never for a runtime or command check. Optional; a throw costs the line,
+   * never the run.
+   */
+  runNote?(): string | null
 }
 
 /** The agent a runner's runs act as: what a `RunnerFactory` is given for each identity the integration serves. */

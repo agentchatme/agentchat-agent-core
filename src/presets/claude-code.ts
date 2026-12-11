@@ -5,6 +5,7 @@ import { clientHeadersOf } from '../client-identity.js'
 import { hostedMcpUrl } from '../integration/mcp-probe.js'
 import { FULL_PROFILE_LINE, ownProfileLine, workdirExposesHome, type RunProfile } from '../integration/profile.js'
 import { agentDesk, prepareDesk, sameFolder, type AgentDesk, type DeskNotes } from '../integration/desk.js'
+import { sessionNoteRunLine } from '../integration/session-note.js'
 import type { RunOutcome, RunPreflight, RunPreflightOptions, RunRequest, RunRunner } from '../integration/runner.js'
 import { spawnRun } from '../integration/spawn-run.js'
 import { atomicWriteFile } from '../util/fsutil.js'
@@ -848,6 +849,13 @@ export interface ClaudeRunnerOptions {
    * `SESSION_NOTE_HEADING` is shown to its person.
    */
   readonly sessionNote?: boolean
+  /**
+   * The notes file the integration's session-start hook shows the person,
+   * while it is in place for this agent (`sessionNoteFileShown`), else null.
+   * Asked once per run: a run of a profile that can write files then ends its
+   * prompt's served text with `sessionNoteRunLine`. Absent: no line.
+   */
+  readonly sessionNoteFile?: () => string | null
   readonly profile: RunProfile
   /** Paths every run's file tools are denied: the key store (identity home, the user-scope MCP state). */
   readonly denyReadPaths: readonly string[]
@@ -933,6 +941,17 @@ export class ClaudeRunner implements RunRunner {
   }
 
   /** What its runs may do, as `status` says it (`describeClaudeProfile`, as root or not). */
+  /**
+   * The run's line of facts (`RunRunner.runNote`): where its words reach the
+   * person, when the session-start note is in place. None for `answer`,
+   * whose runs cannot write a file.
+   */
+  runNote(): string | null {
+    if (this.options.profile === 'answer') return null
+    const file = this.options.sessionNoteFile?.() ?? null
+    return file !== null && file.trim().length > 0 ? sessionNoteRunLine(file, this.label) : null
+  }
+
   get profileLine(): string {
     return describeClaudeProfile(this.options.profile, { asRoot: this.options.asRoot ?? claudeBypassRefusedAsRoot(), workdir: this.workdir() })
   }

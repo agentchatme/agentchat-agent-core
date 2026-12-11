@@ -147,7 +147,7 @@ export interface RunIntegrationOpts {
   workdir: RunWorkdir
   /** Defaults to `AGENTCHAT_RUN_PROFILE` (`resolveRunProfile`: unset is `full`, a value that names no profile is `answer`). */
   profile?: RunProfile
-  /** Defaults to `AGENTCHAT_RUN_BUDGET_MS`, then 60 minutes. */
+  /** Defaults to `AGENTCHAT_RUN_BUDGET_MS`, then 50 minutes. */
   budgetMs?: number
   /** Ends the loop (tests). Production runs until SIGTERM/SIGINT. */
   signal?: AbortSignal

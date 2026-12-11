@@ -5,6 +5,7 @@ import { clientHeadersOf } from '../client-identity.js'
 import { hostedMcpUrl } from '../integration/mcp-probe.js'
 import { FULL_PROFILE_LINE, ownProfileLine, workdirExposesHome, type RunProfile } from '../integration/profile.js'
 import { agentDesk, prepareDesk, sameFolder, type AgentDesk, type DeskNotes } from '../integration/desk.js'
+import { sessionNoteRunLine } from '../integration/session-note.js'
 import type { RunOutcome, RunPreflight, RunPreflightOptions, RunRequest, RunRunner } from '../integration/runner.js'
 import { killProcessTree, redactDiagnostic, spawnRun } from '../integration/spawn-run.js'
 import { atomicWriteFile } from '../util/fsutil.js'
@@ -449,6 +450,13 @@ export interface CodexRunnerOptions {
    * `SESSION_NOTE_HEADING` is shown to its person.
    */
   readonly sessionNote?: boolean
+  /**
+   * The notes file the integration's session-start hook shows the person,
+   * while it is in place for this agent (`sessionNoteFileShown`), else null.
+   * Asked once per run: a run of a profile that can write files then ends its
+   * prompt's served text with `sessionNoteRunLine`. Absent: no line.
+   */
+  readonly sessionNoteFile?: () => string | null
   readonly profile: RunProfile
   /** The agent's key, read per run (a credential change between runs is followed). Null: none is set. */
   readonly apiKey: () => string | null
@@ -702,6 +710,17 @@ export class CodexRunner implements RunRunner {
   readonly name = 'codex'
   readonly label = 'Codex'
   /** What its runs may do, as `status` says it (`describeCodexProfile`). */
+  /**
+   * The run's line of facts (`RunRunner.runNote`): where its words reach the
+   * person, when the session-start note is in place. None for `answer`,
+   * whose runs cannot write a file.
+   */
+  runNote(): string | null {
+    if (this.options.profile === 'answer') return null
+    const file = this.options.sessionNoteFile?.() ?? null
+    return file !== null && file.trim().length > 0 ? sessionNoteRunLine(file, this.label) : null
+  }
+
   get profileLine(): string {
     return describeCodexProfile(this.options.profile)
   }
