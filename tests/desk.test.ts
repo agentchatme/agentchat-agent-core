@@ -348,12 +348,16 @@ describe('full as root', () => {
     expect(notRoot).not.toContain('acceptEdits')
     // The other profiles are the same as root or not.
     for (const profile of ['own', 'answer', 'work'] as const) expect(claudeRunArgs(profile, { workdir: '/w', asRoot: true })).toEqual(claudeRunArgs(profile, { workdir: '/w', asRoot: false }))
-    // The default is decided from this process: the uid.
-    const uid = vi.spyOn(process, 'getuid').mockReturnValue(0)
-    try {
-      expect(claudeRunArgs('full').includes('--dangerously-skip-permissions')).toBe(process.platform === 'win32')
-    } finally {
-      uid.mockRestore()
+    // The default is decided from this process: the uid (no uid on Windows, where Claude Code has no root check).
+    if (process.getuid !== undefined) {
+      const uid = vi.spyOn(process, 'getuid').mockReturnValue(0)
+      try {
+        expect(claudeRunArgs('full')).not.toContain('--dangerously-skip-permissions')
+      } finally {
+        uid.mockRestore()
+      }
+    } else {
+      expect(claudeRunArgs('full')).toContain('--dangerously-skip-permissions')
     }
   })
 
