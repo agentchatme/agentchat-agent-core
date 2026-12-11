@@ -781,15 +781,13 @@ export function formatIntegrationStatus(status: IntegrationStatus | null, now = 
             ? '  re-wake: the server wakes this agent again for cards it has not answered (+1 m, +5 m, +30 m, +3 h)'
             : '  re-wake: not offered by this server — an unanswered card waits for the next message',
         ]),
-    // What the active profile does, in one line with its warning (`describeRunProfile`).
+    // What the active profile does, in one plain line (`describeRunProfile`).
     `  profile: ${status.profile}${status.runtime ? ` (${status.runtime})` : ''} — ${describeRunProfile(status.profile, status.runtime_label ?? null)}`,
     ...(status.workdir !== undefined && workdirExposesHome(status.workdir)
-      ? [
-          `  workdir: ${status.workdir} is your home folder or contains it — a run started by a peer's message there can see everything under it${
-            status.profile === 'answer' || status.profile === 'own' ? " (the presets' own and answer runs use their own empty folder instead)" : ''
-          }; point the workdir at a folder of its own`,
-        ]
-      : []),
+      ? [`  workdir: ${status.workdir} is your home folder or contains it — the presets' runs work in the agent's own folder instead; a command of your own runs there as it is`]
+      : status.workdir !== undefined
+        ? [`  workdir: ${status.workdir}`]
+        : []),
   ]
   if (status.last_run) {
     const r = status.last_run

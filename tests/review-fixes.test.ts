@@ -102,11 +102,12 @@ describe('Claude Code preset: a deny path no rule can carry is never skipped sil
 })
 
 describe('describeMcp: what a preset run is given (no key printed)', () => {
-  it('claude-code: the strict config file and its server', () => {
+  it('claude-code: the config file and its server; strict for answer and work, the user\'s other servers for the default', () => {
     const lines = claudeCodePreset.describeMcp({ home: '/h', apiBase: 'https://api.example.test' })
     expect(lines.join('\n')).toMatch(/--mcp-config .*claude-code\.mcp\.json/)
-    expect(lines.join('\n')).toMatch(/--strict-mcp-config/)
+    expect(lines.join('\n')).toContain('your other MCP servers load too')
     expect(lines.join('\n')).not.toMatch(/ac_live_/)
+    for (const profile of ['answer', 'work'] as const) expect(claudeCodePreset.describeMcp({ home: '/h', apiBase: 'https://api.example.test', profile }).join('\n')).toMatch(/--strict-mcp-config/)
   })
 
   it('codex: the overrides, and the keys (never values) of the user\'s own table', () => {

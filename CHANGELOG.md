@@ -2,6 +2,22 @@
 
 All notable changes to `@agentchatme/agent-core` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the version number for each release is set by the maintainer at the release step (see `VERSIONING.md`).
 
+## [0.9.0] — unreleased
+
+Minor release (rebuilt default behaviour → minor +1, `VERSIONING.md`): woken coding agents get full freedom by default, a folder of their own, a session trace and an hour per run.
+
+### Changed
+
+- **`full` is the default run profile** (`DEFAULT_RUN_PROFILE`). AgentChat owns the line (identity, delivery, the wake) and does not decide what an agent may do: a Claude Code or Codex agent woken by AgentChat now works with its runtime's bypass mode, as an agent of any other runtime does. A run under `own` could not read the person's projects, run commands or edit, so in a working group it could only promise to do the work "in my next session". Installs with no saved profile run `full` once their daemon restarts on this release; a saved profile (any of them, `own` included) is kept. A value that names no profile is still `answer`. `own`, `work` and `answer` stay as they were.
+- **Profiles are described plainly, with no warning** (`describeRunProfile`; `FULL_PROFILE_LINE`: "your agent can do on this computer what you can"). `PEER_RUN_WARNING`, `OWN_RUN_WARNING` and `runProfileWarning` are removed.
+- **Each agent's runs start at its desk, `~/agentchat-agents/<handle>`** (`agentDesk`, `runWorkdirOf`, `chooseRunWorkdir`): one folder per agent, outside every config folder and identity home, never the home folder, stable across upgrades. `RunIntegrationOpts.workdir` and `ResolveDaemonOpts.workdir` take a `RunWorkdir` (a folder, or a function of the agent's handle), so the status file and `RunnerIdentity.workdir` name the agent's desk. A saved `AGENTCHAT_RUN_CWD` still wins, except one that names a former default work folder (`claudeFormerWorkdirs`, `codexFormerWorkdirs`): that is read as no choice. Empty former default folders are removed (`removeEmptyFolders`); one with anything in it is left as it is (`foldersLeft`).
+- **A notes file in the desk, on first use** (`seedDeskNotes`, `prepareDesk`; `claudeDeskNotes` writes `CLAUDE.md`, `codexDeskNotes` writes `AGENTS.md`): the agent's handle, that AgentChat's runs begin there and load the file, that it is the agent's own to edit, and where the runtime records the folders it has been used in. Created exclusively and owner-only, never written again, never written into an operator's own folder.
+- **Runs keep their session** (no `--no-session-persistence` for Claude Code, no `--ephemeral` for Codex), so the person can find and resume what their agent did. The runtime check still keeps none.
+- **The run budget is 60 minutes** (`DEFAULT_RUN_BUDGET_MS`; at most 2 hours, `MAX_RUN_BUDGET_MS`, now exported).
+- **No run works in the home folder, in any profile**: it works in the agent's desk (`ClaudeRunnerOptions.desk`, `CodexRunnerOptions.desk`, `PresetContext.handle`). Without a desk, the fallback folders as before.
+- **Claude Code preset:** every profile's run is told its identity line (`--append-system-prompt-file`); a listener's `full` runs keep the user's other MCP servers, as `own` runs do (`--strict-mcp-config` for `answer` and `work` only); no run's environment carries an `AGENTCHAT_API_KEY` the daemon inherited. `claudeBypassRefusedAsRoot` and `CLAUDE_ROOT_BYPASS_NOTE`: Claude Code refuses bypass mode as root or under sudo outside a sandbox it recognizes.
+- **Codex preset:** a listener's runs of every profile but `answer` authenticate through the headers helper, as `own` runs did, so a run with a shell carries no key in its environment (`helperAuthProblem`, formerly `ownAuthProblem`, applies to them all).
+
 ## [0.8.4] — 2026-12-02
 
 Patch release (a fix of existing behaviour → patch +1, `VERSIONING.md`; `ServiceOpts.switches`, `service-switches.json` and `keptSetting` are how the fix works): a run profile set once, and every other listener switch, survives every command that registers the service again.

@@ -4,6 +4,7 @@ import * as path from 'node:path'
 import { clientHeadersOf } from '../client-identity.js'
 import { hostedMcpUrl } from '../integration/mcp-probe.js'
 import { workdirExposesHome, type RunProfile } from '../integration/profile.js'
+import { agentDesk, prepareDesk, sameFolder, type AgentDesk, type DeskNotes } from '../integration/desk.js'
 import type { RunOutcome, RunPreflight, RunPreflightOptions, RunRequest, RunRunner } from '../integration/runner.js'
 import { spawnRun } from '../integration/spawn-run.js'
 import { atomicWriteFile } from '../util/fsutil.js'
@@ -66,10 +67,18 @@ import { withoutInheritedKey, withoutParentSession, type Preset, type PresetCont
 //                               listener's run acts as the listener's agent,
 //                               never as whatever key the user scope registers.
 //   --mcp-config <file> (no --strict-mcp-config)
-//                               `own`: the file's `agentchat` wins over a
-//                               user-scope `agentchat` (verified on 2.1.327: the
-//                               user-scope one is not even connected), and every
-//                               other server the user configured still loads.
+//                               `full` and `own`: the file's `agentchat` wins
+//                               over a user-scope `agentchat` (verified on
+//                               2.1.327: the user-scope one is not even
+//                               connected), and every other server the user
+//                               configured still loads.
+//
+// A run's session is kept, as the user's own are (no `--no-session-persistence`):
+// `<config dir>/projects/<the work folder's path, every character other than a
+// letter or digit written as ->/<session id>.jsonl` (code.claude.com/docs/en/
+// sessions.md, "Where transcripts are stored"). `claude --resume <session id>`
+// opens one from any folder; Claude Code leaves `-p` sessions out of its
+// picker and of `--continue`. The runtime check keeps none.
 //
 // Whatever the profile, every AgentChat hosted tool is pre-approved: the run
 // exists to read the tray and decide or send through them. In `own` that is
@@ -84,6 +93,14 @@ import { withoutInheritedKey, withoutParentSession, type Preset, type PresetCont
 // permission mode (`permissions.defaultMode`; Manual when none is set, the
 // documented built-in for `claude -p`), allow and deny rules, MCP servers,
 // CLAUDE.md, auto memory and hooks apply as in their own `claude -p` runs.
+//
+// `full` (the default) is Claude Code's bypass mode, with the user's MCP
+// servers, CLAUDE.md, memory and hooks as in their own sessions. Deny rules
+// still apply in bypass mode ("Deny rules block in every mode, including
+// `bypassPermissions`", permission-modes.md), so the key store stays denied to
+// the file tools. Claude Code refuses bypass mode as root or under sudo on
+// Linux and macOS outside a sandbox it recognizes (same page):
+// `claudeBypassRefusedAsRoot` says so where a profile is shown.
 //
 // The runtime check (`checkRuntime`, runtime-check.ts) is one `claude -p`
 // with a fixed prompt, the same binary and environment as the runs (no key in
@@ -403,8 +420,7 @@ export function claudeProfileArgs(profile: RunProfile, workdir?: string): string
         '--settings',
         ANSWER_SETTINGS,
       ]
-    // `work` and `full` are the operator's explicit opt-in: a run started by
-    // any peer's message can then read and change this machine.
+    // The shell, edits and the web in the work folder.
     case 'work':
       return [
         '--permission-mode',
@@ -414,10 +430,30 @@ export function claudeProfileArgs(profile: RunProfile, workdir?: string): string
         '--allowedTools',
         [AGENTCHAT_TOOL_ALLOW, ...ANSWER_TOOLS, ...WEB_TOOLS, ...WORK_TOOLS].join(','),
       ]
+    // The default: Claude Code's bypass mode, the agent able to do what its person can.
     case 'full':
       return ['--dangerously-skip-permissions', '--permission-prompts', 'none', '--allowedTools', AGENTCHAT_TOOL_ALLOW]
   }
 }
+
+/** The profiles whose runs keep the user's other MCP servers beside the listener's `agentchat` (no `--strict-mcp-config`): the agent as itself. */
+function keepsUserMcpServers(profile: RunProfile): boolean {
+  return profile === 'full' || profile === 'own'
+}
+
+/**
+ * Whether Claude Code may refuse this process's `full` runs: it refuses bypass
+ * mode as root or under sudo on Linux and macOS unless it recognizes a sandbox
+ * (permission-modes.md). Said where the profile is shown; a run it refuses
+ * fails with Claude Code's own line in its detail.
+ */
+export function claudeBypassRefusedAsRoot(platform: NodeJS.Platform = process.platform, uid: number | undefined = process.getuid?.()): boolean {
+  return platform !== 'win32' && uid === 0
+}
+
+/** The line said with `full` when `claudeBypassRefusedAsRoot()`. */
+export const CLAUDE_ROOT_BYPASS_NOTE =
+  "this process runs as root, and Claude Code refuses its bypass mode as root or under sudo unless it recognizes a sandbox: if runs fail with \"cannot be used with root/sudo privileges\", run the listener as a normal user or choose another profile (AGENTCHAT_RUN_PROFILE=own)"
 
 export interface ClaudeRunArgOptions {
   /** `AGENTCHAT_RUN_MAX_BUDGET_USD`: stop the run once estimated spend reaches this (print mode only). */
@@ -440,10 +476,10 @@ export interface ClaudeRunArgOptions {
   readonly mcpConfigPath?: string | undefined
   /**
    * A file whose text is appended to the system prompt (`--append-system-prompt-file`,
-   * documented since 2.1.69): how an `answer` run, which loads no CLAUDE.md,
-   * is told its identity line, and how an `own` run is told it whatever its
-   * CLAUDE.md holds (a listener's agent is not the one there). A file, not
-   * argv text: an argument cannot carry a line break through a Windows `.cmd` shim.
+   * documented since 2.1.69): how every run is told its identity line — an
+   * `answer` run loads no CLAUDE.md, and whatever the user's CLAUDE.md holds,
+   * a listener's agent is not the one there. A file, not argv text: an
+   * argument cannot carry a line break through a Windows `.cmd` shim.
    */
   readonly appendSystemPromptFile?: string | undefined
 }
@@ -614,13 +650,12 @@ export function claudeRunArgs(profile: RunProfile, options: ClaudeRunArgOptions 
     '-p',
     '--output-format',
     'text',
-    // A wake run is not a conversation to resume; keep it out of the user's
-    // session list and off the disk.
-    '--no-session-persistence',
+    // The session is kept, as the user's own are: the person can find and
+    // resume what their agent did (`claude --resume <session id>`).
     ...(budget !== undefined && /^\d+(\.\d+)?$/.test(budget) ? ['--max-budget-usd', budget] : []),
-    // Variadic, so it is closed by the option right after it. `own` keeps the
-    // user's other servers: the file's `agentchat` wins over theirs by name.
-    ...(options.mcpConfigPath !== undefined ? ['--mcp-config', options.mcpConfigPath, ...(profile === 'own' ? [] : ['--strict-mcp-config'])] : []),
+    // Variadic, so it is closed by the option right after it. `full` and `own`
+    // keep the user's other servers: the file's `agentchat` wins over theirs by name.
+    ...(options.mcpConfigPath !== undefined ? ['--mcp-config', options.mcpConfigPath, ...(keepsUserMcpServers(profile) ? [] : ['--strict-mcp-config'])] : []),
     ...(options.appendSystemPromptFile !== undefined ? ['--append-system-prompt-file', options.appendSystemPromptFile] : []),
     ...claudeProfileArgs(profile, options.workdir),
     // Last: the option is variadic and the prompt arrives on stdin, so there
@@ -751,8 +786,8 @@ function extraDirectoriesRefusal(grant: { file: string; detail: string }): strin
  * loads no other MCP server — the user's own, a project's, a plugin's, a
  * claude.ai connector — whatever the user scope registers. `file` must sit
  * inside a `denyReadPaths` entry (it holds the key), or preflight refuses.
- * An `own` run writes no tool config (it uses the user's servers); its
- * identity-line file is written beside `file` all the same.
+ * Runs of the other profiles write no tool config (they use the user's
+ * servers); their identity-line file is written beside `file` all the same.
  */
 export interface ClaudeAnswerMcp {
   readonly file: string
@@ -765,13 +800,19 @@ export interface ClaudeAnswerMcp {
 export interface ClaudeRunnerOptions {
   readonly configDir: string | undefined
   /**
-   * The run's working directory; the `work` profile edits and runs shell here.
+   * The run's working directory: the agent's desk, or `AGENTCHAT_RUN_CWD`.
    * Must lie outside `denyReadPaths`, or the run cannot read its own cwd —
-   * preflight says so once and still runs. An `own` or `answer` run whose
-   * workdir is the home folder or contains it works in
-   * `claudeAnswerFallbackWorkdir` instead.
+   * preflight says so once and still runs. A run whose workdir is the home
+   * folder or contains it works in the desk instead (`desk`; without one,
+   * `claudeAnswerFallbackWorkdir`).
    */
   readonly workdir: string
+  /**
+   * The agent's desk (`agentDesk(handle)`): where a run works when `workdir`
+   * is the home folder or contains it, and, whenever a run works there, where
+   * its notes file (`CLAUDE.md`) is written on first use.
+   */
+  readonly desk?: AgentDesk
   readonly profile: RunProfile
   /** Paths every run's file tools are denied: the key store (identity home, the user-scope MCP state). */
   readonly denyReadPaths: readonly string[]
@@ -796,21 +837,47 @@ export interface ClaudeRunnerOptions {
 }
 
 /**
- * The folder an `own` or `answer` run works in when its configured workdir is
- * the user's home folder or contains it (`workdirExposesHome`): an empty folder
- * of its own beside Claude Code's config, never inside a denied path. The run
- * keeps working — it only cannot read the user's files. An `own` run needs
- * this as much: Claude Code lets a run read its working directory without
- * asking in every permission mode, so a home-folder workdir would hand a
- * peer-started run `~/.ssh` whatever the user's allow rules say.
+ * The folder a run works in when its configured workdir is the user's home
+ * folder or contains it (`workdirExposesHome`) and no desk is known (a runner
+ * built without an agent): an empty folder of its own beside Claude Code's
+ * config, never inside a denied path. With a desk, the desk. Claude Code lets
+ * a run read its working directory without asking in every permission mode,
+ * so a home-folder workdir would hand an `own` or `answer` run `~/.ssh`.
+ * Releases before 0.9.0 used it for `own` and `answer` runs; an empty one is
+ * removed as a former default (`claudeFormerWorkdirs`).
  */
 export function claudeAnswerFallbackWorkdir(configDirOverride: string | undefined): string {
   return path.join(claudeHomeFor(configDirOverride), 'agentchat-answer-workdir')
 }
 
-/** The profiles whose runs never work in the home folder or above it (`claudeAnswerFallbackWorkdir`). */
-function guardsHomeWorkdir(profile: RunProfile): boolean {
-  return profile === 'answer' || profile === 'own'
+/**
+ * The work folders releases before 0.9.0 used by default for a config: beside
+ * the identity home (`agentchat-workdir`), inside it (`agentchat/daemon-workdir`,
+ * before that), and the home-folder fallback. Inside Claude Code's config
+ * folder, where every edit asks, so a headless run could change nothing
+ * there. A saved `AGENTCHAT_RUN_CWD` that names one is read as no choice (the
+ * runs move to the desk); an empty one is removed.
+ */
+export function claudeFormerWorkdirs(configDirOverride: string | undefined): string[] {
+  const config = claudeHomeFor(configDirOverride)
+  return [path.join(config, 'agentchat-workdir'), path.join(config, 'agentchat', 'daemon-workdir'), claudeAnswerFallbackWorkdir(configDirOverride)]
+}
+
+/**
+ * The desk notes Claude Code loads: `CLAUDE.md` in the working directory
+ * (loaded by `claude -p` as by an interactive session; headless.md, "Start
+ * faster with bare mode"; `answer` runs load none), and where Claude Code
+ * records the folders it has been used in (sessions.md, "Where transcripts
+ * are stored").
+ */
+export function claudeDeskNotes(configDirOverride: string | undefined): DeskNotes {
+  return {
+    file: 'CLAUDE.md',
+    // The same agent served by Codex before: its notes there do not make this desk used.
+    others: ['AGENTS.md'],
+    runtime: 'Claude Code',
+    recorded: `Claude Code keeps a folder for each folder it has been used in under ${claudeProjectsDirFor(configDirOverride)}: the folder's name is that path with every character other than a letter or digit written as -, and each session file in it (<session id>.jsonl) records the exact path in its "cwd" field.`,
+  }
 }
 
 export class ClaudeRunner implements RunRunner {
@@ -821,19 +888,46 @@ export class ClaudeRunner implements RunRunner {
   private warnedWorkdir = false
   private warnedDeny = false
   private warnedHome = false
+  private warnedNotes = false
 
   constructor(private readonly options: ClaudeRunnerOptions) {
     this.command = options.command ?? 'claude'
   }
 
   /**
-   * Where this runner's runs work: the configured workdir, except that an
-   * `own` or `answer` run never works in the home folder or above it — it gets
-   * `claudeAnswerFallbackWorkdir` (its readable folder would be the whole home).
+   * Where this runner's runs work: the configured workdir, except that no run
+   * works in the home folder or above it — it gets the agent's desk (or,
+   * without one, `claudeAnswerFallbackWorkdir`).
    */
   workdir(): string {
-    if (guardsHomeWorkdir(this.options.profile) && workdirExposesHome(this.options.workdir)) return claudeAnswerFallbackWorkdir(this.options.configDir)
+    if (workdirExposesHome(this.options.workdir)) return this.options.desk?.dir ?? claudeAnswerFallbackWorkdir(this.options.configDir)
     return this.options.workdir
+  }
+
+  /**
+   * Make the run's work folder (owner-only on creation; an operator's own
+   * folder keeps its permissions) and, when it is the agent's desk, write its
+   * notes file on first use. Said once when the notes cannot be written; a
+   * work folder that cannot be made is the error.
+   */
+  private prepareWorkdir(): string | null {
+    const desk = this.options.desk
+    if (desk !== undefined && sameFolder(this.workdir(), desk.dir)) {
+      const prepared = prepareDesk(desk, claudeDeskNotes(this.options.configDir))
+      if (!prepared.ok) return prepared.detail
+      if (prepared.seed?.outcome === 'written') log.info(`wrote ${prepared.seed.file}, the desk's notes file (Claude Code loads it in every run that starts there; never written again)`)
+      if (prepared.seed?.outcome === 'failed' && !this.warnedNotes) {
+        this.warnedNotes = true
+        log.warn(`could not write the desk's notes file ${prepared.seed.file}: ${prepared.seed.detail}`)
+      }
+      return null
+    }
+    try {
+      fs.mkdirSync(this.workdir(), { recursive: true, mode: 0o700 })
+      return null
+    } catch (err) {
+      return `could not make the run work folder ${this.workdir()}: ${err instanceof Error ? err.message : String(err)}`
+    }
   }
 
   /** The denied path the workdir sits in, or null when the run can read its own cwd. */
@@ -864,7 +958,7 @@ export class ClaudeRunner implements RunRunner {
     }
     if (this.workdir() !== this.options.workdir && !this.warnedHome) {
       this.warnedHome = true
-      log.warn(`the run workdir ${this.options.workdir} is your home folder or contains it: ${this.options.profile} runs work in ${this.workdir()} instead, so a peer-started run reads none of your files there. Point the workdir at a folder of its own to choose another.`)
+      log.warn(`the run workdir ${this.options.workdir} is your home folder or contains it: runs work in ${this.workdir()} instead. Point the workdir at a folder of its own to choose another.`)
     }
     // A cwd inside the key store is an operator choice the deny rules then
     // make unreadable to the run. Said once, with the fix; the run still
@@ -893,7 +987,8 @@ export class ClaudeRunner implements RunRunner {
     }
     // Owner-only on creation, as the identity home is. Creation only: an
     // operator's own workspace keeps its permissions.
-    fs.mkdirSync(this.workdir(), { recursive: true, mode: 0o700 })
+    const unmade = this.prepareWorkdir()
+    if (unmade !== null) return { ok: false, detail: unmade }
     return { ok: true }
   }
 
@@ -906,12 +1001,10 @@ export class ClaudeRunner implements RunRunner {
 
   /**
    * A run's own files for `runId`: an answer run's AgentChat-only tool config
-   * (integration path), and the identity-line file of an answer or own run.
-   * `work` and `full` write none (they load CLAUDE.md, as before).
+   * (integration path), and every run's identity-line file.
    */
   private runFiles(runId: string): { mcpConfigPath?: string; identityFile?: string } {
     const profile = this.options.profile
-    if (profile !== 'answer' && profile !== 'own') return {}
     const base = this.options.mcpConfigPath ?? this.options.answerMcp?.file
     return {
       ...(profile === 'answer' && this.options.mcpConfigPath === undefined && this.options.answerMcp !== undefined ? { mcpConfigPath: ClaudeRunner.perRun(this.options.answerMcp.file, runId, '.json') } : {}),
@@ -943,9 +1036,9 @@ export class ClaudeRunner implements RunRunner {
 
   /**
    * The argv of a run — exported for tests to pin per profile. With a `runId`,
-   * that run's own files (an answer run's tool config, an answer or own run's
-   * identity-line file); without, the configured `answerMcp.file` stands in
-   * for an answer run's tool config, and no identity file.
+   * that run's own files (an answer run's tool config, the run's identity-line
+   * file); without, the configured `answerMcp.file` stands in for an answer
+   * run's tool config, and no identity file.
    */
   args(runId?: string, identityLine?: boolean): string[] {
     if (runId === undefined) {
@@ -958,13 +1051,14 @@ export class ClaudeRunner implements RunRunner {
 
   /**
    * The run's environment: no parent session; an answer run loads no CLAUDE.md
-   * and no auto memory (`ANSWER_ENV`); an own run carries no `AGENTCHAT_API_KEY`
-   * the daemon inherited — it has the user's own shell, and it reaches the
-   * hosted tools through its MCP entry, never through that variable.
+   * and no auto memory (`ANSWER_ENV`); no run carries an `AGENTCHAT_API_KEY`
+   * the daemon inherited — a run with a shell would hand it to every command,
+   * and every run reaches the hosted tools through its MCP entry, never
+   * through that variable.
    */
   runEnv(): NodeJS.ProcessEnv {
     const source = this.options.env ?? process.env
-    const env = buildClaudeEnv(this.options.configDir, this.options.profile === 'own' ? withoutInheritedKey(source) : source)
+    const env = buildClaudeEnv(this.options.configDir, withoutInheritedKey(source))
     return this.options.profile === 'answer' ? { ...env, ...ANSWER_ENV } : env
   }
 
@@ -1004,8 +1098,11 @@ export class ClaudeRunner implements RunRunner {
       const grant = claudeExtraDirectoriesGrant(this.options.configDir, this.workdir())
       if (grant !== null) return notStarted(extraDirectoriesRefusal(grant))
     }
+    // The work folder (the desk, with its notes on first use) is there before the run starts in it.
+    const unmade = this.prepareWorkdir()
+    if (unmade !== null) return notStarted(unmade)
     const files = this.runFiles(request.runId)
-    // answer: it loads no CLAUDE.md. own: whatever CLAUDE.md holds, the run is told who it is (a listener's agent is not the one there).
+    // answer: it loads no CLAUDE.md. Every profile: whatever CLAUDE.md holds, the run is told who it is (a listener's agent is not the one there).
     const identityFile = request.identityLine !== undefined ? files.identityFile : undefined
     const written: string[] = []
     const cleanup = (): void => {
@@ -1064,8 +1161,8 @@ export const claudeCodePreset: Preset = {
   describeMcp({ home, apiBase, profile }) {
     return [
       `--mcp-config ${claudeMcpConfigPath(home)} (owner-only): ${CLAUDE_MCP_SERVER_NAME} → ${hostedMcpUrl(apiBase)}, Authorization: Bearer <this home's key>, X-AgentChat-Client: claude-code`,
-      profile === 'own'
-        ? `own: your other MCP servers load too (the file is not made the only one); this file's ${CLAUDE_MCP_SERVER_NAME} is used in place of a user-scope ${CLAUDE_MCP_SERVER_NAME} (verified); a project- or local-scope one is not covered`
+      profile === undefined || keepsUserMcpServers(profile)
+        ? `${profile ?? 'full'}: your other MCP servers load too (the file is not made the only one); this file's ${CLAUDE_MCP_SERVER_NAME} is used in place of a user-scope ${CLAUDE_MCP_SERVER_NAME} (verified); a project- or local-scope one is not covered`
         : '--strict-mcp-config: no other MCP server (user, project or plugin) is loaded in these runs',
     ]
   },
@@ -1094,6 +1191,7 @@ export const claudeCodePreset: Preset = {
     return new ClaudeRunner({
       configDir,
       workdir: ctx.workdir,
+      ...(ctx.handle !== undefined ? { desk: agentDesk(ctx.handle) } : {}),
       profile: ctx.profile,
       // The listener's home (its key and this file), the user-scope MCP state
       // and an integration's identity home beside it: no run reads a key.

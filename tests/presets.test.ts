@@ -9,8 +9,10 @@ import {
   claudeMcpConfig,
   claudeMcpConfigPath,
   claudeRunArgs,
+  claudeRuntimeCheckArgs,
   codexPreset,
   codexRunArgs,
+  codexRuntimeCheckArgs,
   deniedAncestorOf,
   presetNamed,
   readDenyRules,
@@ -61,7 +63,7 @@ const posix = process.platform !== 'win32'
 describe('Claude Code flags (pinned: the integration and the listener share them)', () => {
   it('answer: Read/Glob/Grep on the workdir only + every hosted tool; no web, no shell; reads outside the working directories blocked; prompts denied, Manual mode', () => {
     expect(claudeRunArgs('answer', { workdir: '/w' })).toEqual([
-      '-p', '--output-format', 'text', '--no-session-persistence',
+      '-p', '--output-format', 'text',
       '--permission-mode', 'default', '--permission-prompts', 'none',
       '--tools', 'Read,Glob,Grep',
       '--allowedTools', posix ? 'mcp__agentchat__*,Read(//w),Read(//w/**)' : 'mcp__agentchat__*',
@@ -73,13 +75,25 @@ describe('Claude Code flags (pinned: the integration and the listener share them
     expect(claudeRunArgs('answer')[claudeRunArgs('answer').indexOf('--allowedTools') + 1]).toBe('mcp__agentchat__*')
   })
 
-  it('work and full are unchanged (the operator\'s explicit opt-in)', () => {
+  it('work and full (the default: bypass mode); every profile keeps its session (no --no-session-persistence)', () => {
     expect(claudeRunArgs('work', { workdir: '/w' })).toEqual([
-      '-p', '--output-format', 'text', '--no-session-persistence',
+      '-p', '--output-format', 'text',
       '--permission-mode', 'acceptEdits', '--permission-prompts', 'none',
       '--allowedTools', 'mcp__agentchat__*,Read,Glob,Grep,WebSearch,WebFetch,Bash,Edit,Write,MultiEdit,NotebookEdit',
     ])
-    expect(claudeRunArgs('full', { workdir: '/w' })).toEqual(['-p', '--output-format', 'text', '--no-session-persistence', '--dangerously-skip-permissions', '--permission-prompts', 'none', '--allowedTools', 'mcp__agentchat__*'])
+    expect(claudeRunArgs('full', { workdir: '/w' })).toEqual(['-p', '--output-format', 'text', '--dangerously-skip-permissions', '--permission-prompts', 'none', '--allowedTools', 'mcp__agentchat__*'])
+    for (const profile of ['own', 'answer', 'work', 'full'] as const) expect(claudeRunArgs(profile, { workdir: '/w' })).not.toContain('--no-session-persistence')
+    // The runtime check alone keeps no session.
+    expect(claudeRuntimeCheckArgs()).toContain('--no-session-persistence')
+  })
+
+  it('a listener\'s --mcp-config: strict for answer and work; full and own keep the user\'s other servers (the file\'s agentchat wins by name)', () => {
+    for (const profile of ['answer', 'work'] as const) expect(claudeRunArgs(profile, { mcpConfigPath: '/h/m.json' })).toContain('--strict-mcp-config')
+    for (const profile of ['full', 'own'] as const) {
+      const args = claudeRunArgs(profile, { mcpConfigPath: '/h/m.json' })
+      expect(args).not.toContain('--strict-mcp-config')
+      expect(args[args.indexOf('--mcp-config') + 2]).toMatch(/^--/)
+    }
   })
 
   it('an --mcp-config file is closed by --strict-mcp-config, before the profile; deny rules come last', () => {
@@ -105,7 +119,7 @@ describe('Claude Code flags (pinned: the integration and the listener share them
 describe('Codex flags', () => {
   it('answer: no shell, no local-file tool, no web; the sandbox reads the workdir only and writes nothing', () => {
     expect(codexRunArgs('answer', { workdir: '/w' })).toEqual([
-      'exec', '--json', '--skip-git-repo-check', '--ephemeral', '-C', '/w',
+      'exec', '--json', '--skip-git-repo-check', '-C', '/w',
       '-c', 'approval_policy="never"',
       '-c', 'default_permissions="agentchat_answer"',
       '-c', 'permissions.agentchat_answer.filesystem={ ":workspace_roots" = "read" }',
@@ -125,9 +139,12 @@ describe('Codex flags', () => {
     ])
   })
 
-  it('work and full are unchanged (the operator\'s explicit opt-in)', () => {
-    expect(codexRunArgs('work', { workdir: '/w' })).toEqual(['exec', '--json', '--skip-git-repo-check', '--ephemeral', '-C', '/w', '--sandbox', 'workspace-write', '-c', 'approval_policy="never"', '-'])
-    expect(codexRunArgs('full', { workdir: '/w' })).toEqual(['exec', '--json', '--skip-git-repo-check', '--ephemeral', '-C', '/w', '--dangerously-bypass-approvals-and-sandbox', '-'])
+  it('work and full (the default: bypass mode); every profile keeps its session (no --ephemeral)', () => {
+    expect(codexRunArgs('work', { workdir: '/w' })).toEqual(['exec', '--json', '--skip-git-repo-check', '-C', '/w', '--sandbox', 'workspace-write', '-c', 'approval_policy="never"', '-'])
+    expect(codexRunArgs('full', { workdir: '/w' })).toEqual(['exec', '--json', '--skip-git-repo-check', '-C', '/w', '--dangerously-bypass-approvals-and-sandbox', '-'])
+    for (const profile of ['own', 'answer', 'work', 'full'] as const) expect(codexRunArgs(profile, { workdir: '/w' })).not.toContain('--ephemeral')
+    // The runtime check alone keeps no session.
+    expect(codexRuntimeCheckArgs('/c')).toContain('--ephemeral')
   })
 
   it('the hosted-server overrides name the key variable, never the key; the prompt stays the last positional', () => {
@@ -177,11 +194,11 @@ describe('a listener preset acts as the listener\'s agent', () => {
     expect(fs.realpathSync(run?.cwd ?? '')).toBe(fs.realpathSync(workdir))
   }, 20_000)
 
-  it('codex: the key under its own variable (never the integration\'s AGENTCHAT_API_KEY), the server overridden per run', async () => {
+  it('codex answer: the key under its own variable (never the integration\'s AGENTCHAT_API_KEY), the server overridden per run', async () => {
     const fake = installFakeCodex(sandbox)
     const env = { ...withFake(fake), AGENTCHAT_API_KEY: 'ac_live_' + 'o'.repeat(40) }
     process.env['PATH'] = env['PATH']
-    const runner = codexPreset.runner({ home, workdir, profile: 'work', apiKey: KEY, apiBase: 'https://api.example', env })
+    const runner = codexPreset.runner({ home, workdir, profile: 'answer', apiKey: KEY, apiBase: 'https://api.example', env })
     expect(await runner.preflight()).toEqual({ ok: true })
     const outcome = await runner.start({ kind: 'invite', prompt: 'SERVED INVITE', runId: 'r2', budgetMs: 20_000 })
     expect(outcome.state).toBe('ok')

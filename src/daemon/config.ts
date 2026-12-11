@@ -2,6 +2,7 @@ import * as path from 'node:path'
 import { AgentChatClient } from 'agentchatme'
 import { resolveIdentity } from '../identity/credentials.js'
 import { clientIdentityOf, type IntegrationClient } from '../client-identity.js'
+import { runWorkdirFor, type RunWorkdir } from '../integration/desk.js'
 
 // ─── Daemon identity resolution ─────────────────────────────────────────────
 //
@@ -23,7 +24,7 @@ export interface DaemonConfig {
   wsBase: string
   /** The identity home. Credentials, leader lock, and heartbeat all live here. */
   home: string
-  /** Scratch dir for runs (the headless run's cwd). */
+  /** The run's working directory for this agent (the headless run's cwd). */
   workdir: string
 }
 
@@ -40,8 +41,8 @@ export function wsUrlFor(apiBase: string): string {
 export interface ResolveDaemonOpts {
   /** THE identity home. Required — this module never derives one. */
   home: string
-  /** The run workdir. Required — this module never derives one either. */
-  workdir: string
+  /** The run workdir, or how to find it for the agent (its desk is named by its handle). Required — this module never derives one. */
+  workdir: RunWorkdir
   /** How to identify to the server when the handle has to be asked for. */
   client: IntegrationClient
   /** Whether `AGENTCHAT_API_KEY` may stand in for a home that holds no key (default true; it never replaces one: see `resolveIdentity`). */
@@ -88,6 +89,6 @@ export async function resolveDaemonConfig(opts: ResolveDaemonOpts): Promise<Daem
     apiBase: id.apiBase,
     wsBase: wsBaseFor(id.apiBase),
     home,
-    workdir: path.resolve(opts.workdir),
+    workdir: runWorkdirFor(opts.workdir, handle),
   }
 }

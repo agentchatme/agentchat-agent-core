@@ -183,13 +183,12 @@ export {
   INTEGRATION_ENV_LEGACY_REMOVAL,
   RUN_BUDGET_ENV,
   DEFAULT_RUN_BUDGET_MS,
+  MAX_RUN_BUDGET_MS,
   isRunProfile,
   resolveRunProfile,
   describeRunProfileValue,
-  PEER_RUN_WARNING,
-  OWN_RUN_WARNING,
+  FULL_PROFILE_LINE,
   ownProfileLine,
-  runProfileWarning,
   describeRunProfile,
   workdirExposesHome,
   integrationDisabled,
@@ -197,6 +196,30 @@ export {
   resolveRunBudgetMs,
   type RunProfile,
 } from './integration/profile.js'
+
+// The desk: the folder an agent's woken runs start in, and its notes file.
+export {
+  DESKS_DIR,
+  RUN_CWD_ENV,
+  desksRoot,
+  deskFolderName,
+  agentDesk,
+  sameFolder,
+  chooseRunWorkdir,
+  runWorkdirOf,
+  runWorkdirFor,
+  deskNotesText,
+  seedDeskNotes,
+  prepareDesk,
+  removeEmptyFolders,
+  foldersLeft,
+  type AgentDesk,
+  type RunWorkdir,
+  type RunWorkdirChoice,
+  type RunWorkdirOptions,
+  type DeskNotes,
+  type DeskNotesSeed,
+} from './integration/desk.js'
 
 // Integration status, as the daemon writes it and `status` reads it.
 export {

@@ -127,13 +127,11 @@ describe('integration status file', () => {
     expect(lines).not.toMatch(/doorbell|knock/i)
   })
 
-  it('says plainly what work and full mean for the machine; answer carries no warning', () => {
-    expect(formatIntegrationStatus(sample()).join('\n')).not.toContain("peers' messages")
-    for (const profile of ['work', 'full']) {
-      const line = formatIntegrationStatus(sample({ profile })).join('\n').split('\n').find((l) => l.includes('profile:'))
-      expect(line).toContain(`profile: ${profile} (fake) — `)
-      expect(line).toContain("runs started by peers' messages can read and change this machine")
-    }
+  it('says plainly what each profile does, with no warning', () => {
+    const lineOf = (profile: string): string | undefined => formatIntegrationStatus(sample({ profile })).join('\n').split('\n').find((l) => l.includes('profile:'))
+    expect(lineOf('full')).toBe('  profile: full (fake) — your agent can do on this computer what you can')
+    expect(lineOf('work')).toBe('  profile: work (fake) — reply runs get the shell, edits and the web in their work folder, with anything that would ask refused')
+    for (const profile of ['own', 'answer', 'work', 'full']) expect(lineOf(profile)).not.toMatch(/WARN|peers' messages|careful|danger/i)
   })
 
   it('says where the texts came from when they are cached, or missing', () => {
@@ -172,8 +170,8 @@ describe('integration status file', () => {
 })
 
 describe('profile and switches', () => {
-  it('defaults to own; an unknown value is answer (fail-safe)', () => {
-    expect(resolveRunProfile({})).toBe('own')
+  it('defaults to full; an unknown value is answer (fail-safe)', () => {
+    expect(resolveRunProfile({})).toBe('full')
     expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: 'WORK' })).toBe('work')
     expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: 'full' })).toBe('full')
     expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: 'yolo' })).toBe('answer')
@@ -190,10 +188,10 @@ describe('profile and switches', () => {
     expect(integrationDisabled({})).toBe(false)
   })
 
-  it('the run budget defaults to 10 minutes and is bounded', () => {
-    expect(resolveRunBudgetMs({})).toBe(600_000)
+  it('the run budget defaults to 60 minutes and is bounded at 2 hours', () => {
+    expect(resolveRunBudgetMs({})).toBe(3_600_000)
     expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: '120000' })).toBe(120_000)
-    expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: '5' })).toBe(600_000)
+    expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: '5' })).toBe(3_600_000)
     expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: String(10 * 3_600_000) })).toBe(2 * 3_600_000)
   })
 })

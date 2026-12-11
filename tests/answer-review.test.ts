@@ -69,7 +69,7 @@ function claude(fake: FakeRuntime, extra: Partial<ClaudeRunnerOptions> = {}): Cl
 }
 
 describe('M1 — Claude Code answer: no user context files; the identity line by the system prompt', () => {
-  it('an answer run loads no CLAUDE.md of any scope and no auto memory; work and full load them as before', async () => {
+  it('an answer run loads no CLAUDE.md of any scope and no auto memory; work and full load them as before (and are told who they are too)', async () => {
     const fake = installFakeClaude(sandbox)
     for (const profile of ['answer', 'work', 'full'] as const) {
       const runner = claude(fake, { profile })
@@ -83,7 +83,6 @@ describe('M1 — Claude Code answer: no user context files; the identity line by
     for (const run of [work, full]) {
       expect(run?.env['CLAUDE_CODE_DISABLE_CLAUDE_MDS']).toBeUndefined()
       expect(run?.env['CLAUDE_CODE_DISABLE_AUTO_MEMORY']).toBeUndefined()
-      expect(run?.argv).not.toContain('--append-system-prompt-file')
     }
   }, 30_000)
 
