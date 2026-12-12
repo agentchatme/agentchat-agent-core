@@ -337,7 +337,7 @@ describe('the home folder is no answer run\'s workdir', () => {
     }
   })
 
-  it.skipIf(!posix)('claude-code: an answer run started with the home folder as workdir works in its own empty folder; work keeps the operator\'s choice', async () => {
+  it.skipIf(!posix)('claude-code: a run started with the home folder as workdir works in the agent\'s desk (without one, an empty folder of its own), in every profile', async () => {
     const fake = installFakeClaude(sandbox)
     const fakeHome = path.join(sandbox, 'user-home')
     fs.mkdirSync(fakeHome)
@@ -348,8 +348,9 @@ describe('the home folder is no answer run\'s workdir', () => {
     expect(answer.workdir()).toBe(claudeAnswerFallbackWorkdir(configDir))
     expect(await answer.preflight()).toEqual({ ok: true })
     expect((await answer.start(request)).state).toBe('ok')
-    const work = new ClaudeRunner({ ...base, profile: 'work' })
-    expect(work.workdir()).toBe(fakeHome)
+    const desk = { dir: path.join(fakeHome, 'agentchat-agents', 'me'), handle: 'me' }
+    const work = new ClaudeRunner({ ...base, profile: 'work', desk })
+    expect(work.workdir()).toBe(desk.dir)
     expect(await work.preflight()).toEqual({ ok: true })
     expect((await work.start(request)).state).toBe('ok')
     const [answerRun, workRun] = readFakeRuns(fake)
@@ -358,7 +359,10 @@ describe('the home folder is no answer run\'s workdir', () => {
     expect(allowed).toContain(`Read(/${claudeAnswerFallbackWorkdir(configDir)}/**)`)
     expect(allowed).not.toContain(`Read(/${fakeHome}/**)`)
     expect(fs.readdirSync(claudeAnswerFallbackWorkdir(configDir))).toEqual([])
-    expect(fs.realpathSync(workRun?.cwd ?? '')).toBe(fs.realpathSync(fakeHome))
+    expect(fs.realpathSync(workRun?.cwd ?? '')).toBe(fs.realpathSync(desk.dir))
+    // The desk got its notes file; the home folder got nothing.
+    expect(fs.readdirSync(desk.dir)).toEqual(['CLAUDE.md'])
+    expect(fs.readdirSync(fakeHome)).toEqual(['agentchat-agents'])
   }, 20_000)
 
   it.skipIf(!posix)('codex: the same for -C', async () => {
@@ -371,12 +375,14 @@ describe('the home folder is no answer run\'s workdir', () => {
     const answer = new CodexRunner({ ...base, profile: 'answer' })
     expect(await answer.preflight()).toEqual({ ok: true })
     expect((await answer.start(request)).state).toBe('ok')
-    const full = new CodexRunner({ ...base, profile: 'full' })
+    const desk = { dir: path.join(fakeHome, 'agentchat-agents', 'me'), handle: 'me' }
+    const full = new CodexRunner({ ...base, profile: 'full', desk })
     expect(await full.preflight()).toEqual({ ok: true })
     expect((await full.start(request)).state).toBe('ok')
     const [answerRun, fullRun] = readFakeRuns(fake)
     expect(answerRun?.argv[(answerRun?.argv.indexOf('-C') ?? 0) + 1]).toBe(codexAnswerFallbackWorkdir(codexHome))
-    expect(fullRun?.argv[(fullRun?.argv.indexOf('-C') ?? 0) + 1]).toBe(path.dirname(fakeHome))
+    expect(fullRun?.argv[(fullRun?.argv.indexOf('-C') ?? 0) + 1]).toBe(desk.dir)
+    expect(fs.readdirSync(desk.dir)).toEqual(['AGENTS.md'])
   }, 20_000)
 
   it('status warns when the workdir is the home folder or above it', () => {
@@ -387,11 +393,11 @@ describe('the home folder is no answer run\'s workdir', () => {
     } as IntegrationStatus
     const at = (workdir: string, profile = 'answer'): string => formatIntegrationStatus({ ...base, profile, workdir }).join('\n')
     expect(at(os.homedir())).toContain(`workdir: ${os.homedir()} is your home folder or contains it`)
-    expect(at(os.homedir())).toContain("the presets' own and answer runs use their own empty folder instead")
-    expect(at(os.homedir(), 'own')).toContain("the presets' own and answer runs use their own empty folder instead")
-    expect(at(path.parse(os.homedir()).root, 'work')).toContain('is your home folder or contains it — a run started by a peer')
-    expect(at(path.parse(os.homedir()).root, 'work')).not.toContain('their own empty folder')
-    expect(at(path.join(os.homedir(), 'projects', 'agent'))).not.toContain('workdir:')
+    for (const profile of ['answer', 'own', 'work', 'full']) expect(at(os.homedir(), profile)).toContain("the presets' runs work in the agent's own folder instead")
+    expect(at(path.parse(os.homedir()).root, 'work')).toContain('is your home folder or contains it')
+    // Any other work folder is named as it is.
+    expect(at(path.join(os.homedir(), 'projects', 'agent'))).toContain(`  workdir: ${path.join(os.homedir(), 'projects', 'agent')}`)
+    expect(at(path.join(os.homedir(), 'projects', 'agent'))).not.toContain('is your home folder')
     expect(formatIntegrationStatus(base).join('\n')).not.toContain('workdir:')
   })
 })

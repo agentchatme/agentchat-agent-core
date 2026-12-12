@@ -20,8 +20,14 @@ import type { RunRunner } from '../integration/runner.js'
 export interface PresetContext {
   /** The identity home of the agent the runs act as. Runs' file tools are kept off it where the runtime allows. */
   readonly home: string
-  /** The run's working directory. */
+  /** The run's working directory (the agent's desk, or the operator's folder). */
   readonly workdir: string
+  /**
+   * The agent's handle: its desk (`agentDesk`) is where a run works when
+   * `workdir` is the home folder or contains it, and gets the runtime's notes
+   * file on first use when the runs work there. Absent: no desk is known.
+   */
+  readonly handle?: string
   readonly profile: RunProfile
   /** The agent's key and API base, for the hosted tool server the runs reach. Never put on argv. */
   readonly apiKey: string
@@ -69,10 +75,11 @@ export interface Preset {
    * The hosted-tool configuration a listener's run of this preset sees, as
    * lines for `doctor` (keys never printed): what the run is given, and what
    * of the user's own configuration still applies. `profile` is the
-   * listener's (`own` changes what is given); absent, the lines are those of
-   * the other profiles.
+   * listener's; absent, the lines are those of the default profile.
    */
   describeMcp(ctx: { readonly home: string; readonly apiBase: string; readonly env?: NodeJS.ProcessEnv; readonly profile?: RunProfile }): string[]
+  /** What a listener's run of `profile` may do, in one plain line: the same words its runner's `profileLine` says. */
+  describeProfile(profile: string): string
   /** Variables a service must capture for this runtime (where it keeps its config, when relocated). */
   readonly serviceEnv: readonly string[]
   /** Whether the run can read files under the identity home (decides how the manual is pointed to). */

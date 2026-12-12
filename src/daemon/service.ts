@@ -114,6 +114,8 @@ export interface ServiceSwitchOpts {
   readonly names: readonly string[]
   /** The shell the command runs in (default `process.env`). */
   readonly from?: NodeJS.ProcessEnv
+  /** A value that means nothing any more: read as unset, and a registration takes it out (`ResolveSwitchesOptions.dropped`). */
+  readonly dropped?: (name: string, value: string) => boolean
 }
 
 export interface Plan {
@@ -142,6 +144,7 @@ export function serviceSwitches(opts: ServiceRef & { readonly switches?: Service
     home: path.resolve(opts.home),
     names: opts.switches.names,
     ...(opts.switches.from !== undefined ? { from: opts.switches.from } : {}),
+    ...(opts.switches.dropped !== undefined ? { dropped: opts.switches.dropped } : {}),
     installed: () => installedServiceEnv(opts),
   })
 }
@@ -1251,7 +1254,7 @@ export function uninstallService(opts: ServiceRef & { readonly switches?: Servic
   // switches were kept (a service an earlier release registered): kept first,
   // from no shell, so a later registration still has it.
   if (opts.switches !== undefined) {
-    const kept = serviceSwitches({ ...opts, switches: { names: opts.switches.names, from: {} } })
+    const kept = serviceSwitches({ ...opts, switches: { ...opts.switches, from: {} } })
     if (kept !== null) saveServiceSwitches(home, kept)
   }
   const wm = winMode()

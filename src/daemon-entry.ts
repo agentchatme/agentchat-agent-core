@@ -13,6 +13,7 @@
 // genuinely differs per host, so each integration implements `RunRunner` itself.
 
 export { runIntegration, type RunIntegrationOpts } from './integration/run.js'
+export type { RunWorkdir } from './integration/desk.js'
 export { Integration, RUNNER_DEADLINE_SLACK_MS, PREFLIGHT_DEADLINE_MS, RUNTIME_CHECK_DEADLINE_MS, FAILED_RUNS_REPORTED, type IntegrationOptions } from './integration/integration.js'
 // The command check: one run of the owner's command with the check text, as its runs start it.
 export { runCommandCheck } from './integration/command-check.js'

@@ -13,6 +13,7 @@ import type { IntegrationClient } from '../client-identity.js'
 import { Integration, PREFLIGHT_DEADLINE_MS, RUNTIME_RECHECK_MS, withDeadline } from './integration.js'
 import { INTEGRATION_ENV, INTEGRATION_ENV_LEGACY, INTEGRATION_ENV_LEGACY_REMOVAL, integrationDisabledBy, resolveRunBudgetMs, resolveRunProfile, type RunProfile } from './profile.js'
 import { isRunnerFactory, type RunRunner, type RunnerSource } from './runner.js'
+import { runWorkdirFor, type RunWorkdir } from './desk.js'
 import { writeIntegrationStatus, type IntegrationRunsFailing, type IntegrationStandby, type IntegrationStatus, type IntegrationUnservable } from './status.js'
 import type { ManualPointer } from '../skill/manual.js'
 import type { AnchorLoadNote, AnchorServedLine } from '../anchor/follow.js'
@@ -138,11 +139,15 @@ export interface RunIntegrationOpts {
   anchorPath?: string
   /** Which file the runtime loads in `anchorPath`'s place, and whether its identity line is the served one, or null (see `IntegrationOptions.anchorLoadNote`). */
   anchorLoadNote?: (handle: string, served: AnchorServedLine) => AnchorLoadNote | null
-  /** Scratch dir for runs. The integration decides where; this package never derives one. */
-  workdir: string
-  /** Defaults to `AGENTCHAT_RUN_PROFILE` (`resolveRunProfile`: unset is `own`, a value that names no profile is `answer`). */
+  /**
+   * Where runs work: a folder, or how to find one for the agent served
+   * (`runWorkdirOf`: `AGENTCHAT_RUN_CWD`, else the agent's desk, named by its
+   * handle). The integration decides; this package never derives one.
+   */
+  workdir: RunWorkdir
+  /** Defaults to `AGENTCHAT_RUN_PROFILE` (`resolveRunProfile`: unset is `full`, a value that names no profile is `answer`). */
   profile?: RunProfile
-  /** Defaults to `AGENTCHAT_RUN_BUDGET_MS`, then 10 minutes. */
+  /** Defaults to `AGENTCHAT_RUN_BUDGET_MS`, then 50 minutes. */
   budgetMs?: number
   /** Ends the loop (tests). Production runs until SIGTERM/SIGINT. */
   signal?: AbortSignal
@@ -256,7 +261,7 @@ interface Unservable {
  */
 export async function runIntegration(opts: RunIntegrationOpts): Promise<number> {
   const home = path.resolve(opts.home)
-  const workdir = path.resolve(opts.workdir)
+  const workdir = opts.workdir
   const env = opts.env ?? process.env
   const profile = opts.profile ?? resolveRunProfile(env)
   const budgetMs = opts.budgetMs ?? resolveRunBudgetMs(env)
@@ -437,6 +442,16 @@ export async function runIntegration(opts: RunIntegrationOpts): Promise<number> 
     return count === 0 ? null : { count, last: agentLock?.lastRenewError ?? lock.lastRenewError }
   }
 
+  /** The status file's `workdir` while nothing is served: the folder, or the agent's desk once its handle is known (none for a handle that names no folder). */
+  const workdirField = (handle: string | null): { workdir?: string } => {
+    if (typeof workdir === 'string') return { workdir: path.resolve(workdir) }
+    if (handle === null) return {}
+    try {
+      return { workdir: runWorkdirFor(workdir, handle) }
+    } catch {
+      return {}
+    }
+  }
   /** When the status file was last written while nothing is served (the refresh while waiting writes it again). */
   let offStatusAt = 0
   const offStatus = (handle: string | null): void => {
@@ -449,7 +464,9 @@ export async function runIntegration(opts: RunIntegrationOpts): Promise<number> 
       runtime_label: opts.runner.label ?? null,
       handle,
       profile,
-      workdir,
+      profile_line: prepared?.runner.profileLine ?? opts.runner.profileLine ?? null,
+      // The agent's work folder once it is known (its desk is named by its handle).
+      ...workdirField(handle),
       socket: disabled ? 'off' : 'idle',
       wakes: 0,
       wakes_absorbed: 0,

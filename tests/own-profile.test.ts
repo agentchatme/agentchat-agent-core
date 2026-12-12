@@ -6,13 +6,11 @@ import { spawnSync } from 'node:child_process'
 import {
   DEFAULT_RUN_PROFILE,
   FALLBACK_RUN_PROFILE,
-  OWN_RUN_WARNING,
-  PEER_RUN_WARNING,
+  FULL_PROFILE_LINE,
   RUN_PROFILES,
   describeRunProfile,
   ownProfileLine,
   resolveRunProfile,
-  runProfileWarning,
 } from '../src/integration/profile.js'
 import { formatIntegrationStatus, readIntegrationStatus, writeIntegrationStatus, type IntegrationStatus } from '../src/integration/status.js'
 import {
@@ -35,10 +33,11 @@ import {
 } from '../src/presets/index.js'
 import { installFakeClaude, installFakeCodex, readFakeMcpLists, readFakeRuns, type FakeRuntime } from './helpers/fake-runtimes.js'
 
-// ─── The `own` profile: a reply run acts as the agent itself ────────────────
+// ─── The `own` profile: a reply run under the user's own settings ───────────
 //
-// `own` is the default. A run started by a peer's message runs under the
-// user's own Claude Code / Codex permission settings, exactly as their own
+// `full` is the default; `own` is the operator's choice. A run started by a
+// peer's message runs under the user's own Claude Code / Codex permission
+// settings, exactly as their own
 // headless runs do; AgentChat adds only what a run cannot do without (its own
 // tools, pre-approved; nothing ever waiting on a prompt) and what keeps the
 // key out of reach (the key-store deny rules, no key in the run's
@@ -85,17 +84,17 @@ function assertClaudeOwnLeavesSettingsAlone(argv: readonly string[]): void {
   for (const rule of denied === null ? [] : denied.split(',')) expect(rule).toMatch(/^Read\(\/\/.+\)$/)
 }
 
-describe('the default is own; an unknown value is answer (fail-safe)', () => {
+describe('the default is full; an unknown value is answer (fail-safe)', () => {
   it('the profiles, the default and the fallback', () => {
     expect([...RUN_PROFILES]).toEqual(['own', 'answer', 'work', 'full'])
-    expect(DEFAULT_RUN_PROFILE).toBe('own')
+    expect(DEFAULT_RUN_PROFILE).toBe('full')
     expect(FALLBACK_RUN_PROFILE).toBe('answer')
   })
 
-  it('unset or blank is own; a profile in any case is that profile; anything else is answer', () => {
-    expect(resolveRunProfile({})).toBe('own')
-    expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: '' })).toBe('own')
-    expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: '  ' })).toBe('own')
+  it('unset or blank is full; a profile in any case is that profile; anything else is answer', () => {
+    expect(resolveRunProfile({})).toBe('full')
+    expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: '' })).toBe('full')
+    expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: '  ' })).toBe('full')
     expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: 'OWN' })).toBe('own')
     expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: ' answer ' })).toBe('answer')
     expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: 'work' })).toBe('work')
@@ -104,20 +103,18 @@ describe('the default is own; an unknown value is answer (fail-safe)', () => {
   })
 })
 
-describe('what own is called wherever it is offered or described', () => {
-  it('one line naming the runtime, then the honest sentence', () => {
+describe('what each profile is called wherever it is offered or described', () => {
+  it('one plain line per profile, naming the runtime for own; never a warning', () => {
     expect(ownProfileLine('Claude Code')).toBe('reply runs use your own Claude Code permission settings, with anything that would ask refused')
     expect(ownProfileLine('Codex')).toBe('reply runs use your own Codex permission settings, with anything that would ask refused')
-    expect(OWN_RUN_WARNING).toBe("runs started by peers' messages act with those permissions")
-    expect(runProfileWarning('own')).toBe(OWN_RUN_WARNING)
-    expect(describeRunProfile('own', 'Claude Code')).toBe(`${ownProfileLine('Claude Code')}; ${OWN_RUN_WARNING}`)
-    // work and full keep their warning; answer has none.
-    expect(runProfileWarning('work')).toBe(PEER_RUN_WARNING)
-    expect(runProfileWarning('full')).toBe(PEER_RUN_WARNING)
-    expect(runProfileWarning('answer')).toBeNull()
-    expect(describeRunProfile('work', 'Codex')).toContain(PEER_RUN_WARNING)
-    expect(describeRunProfile('full', 'Codex')).toContain(PEER_RUN_WARNING)
-    expect(describeRunProfile('answer', 'Codex')).not.toContain("peers' messages")
+    expect(describeRunProfile('own', 'Claude Code')).toBe(ownProfileLine('Claude Code'))
+    expect(FULL_PROFILE_LINE).toBe('your agent can do on this computer what you can')
+    expect(describeRunProfile('full', 'Codex')).toBe(FULL_PROFILE_LINE)
+    expect(describeRunProfile('work', 'Codex')).toBe('reply runs get the shell, edits and the web in their work folder, with anything that would ask refused')
+    expect(describeRunProfile('answer', 'Codex')).toBe('reply runs get the AgentChat tools and reads inside their own work folder, nothing else')
+    // A value that names no profile is described as answer, which is what it means.
+    expect(describeRunProfile('yolo')).toBe(describeRunProfile('answer'))
+    for (const profile of RUN_PROFILES) expect(describeRunProfile(profile, 'Claude Code')).not.toMatch(/peers'|warn|danger|careful/i)
   })
 
   const sample = (over: Partial<IntegrationStatus> = {}): IntegrationStatus => ({
@@ -148,7 +145,8 @@ describe('what own is called wherever it is offered or described', () => {
 
   it('status says what the active profile does, in the runtime\'s name the daemon recorded', () => {
     const lines = formatIntegrationStatus(sample()).join('\n')
-    expect(lines).toContain(`profile: own (claude) — reply runs use your own Claude Code permission settings, with anything that would ask refused; ${OWN_RUN_WARNING}`)
+    expect(lines).toContain('profile: own (claude) — reply runs use your own Claude Code permission settings, with anything that would ask refused')
+    expect(formatIntegrationStatus(sample({ profile: 'full' })).join('\n')).toContain('profile: full (claude) — your agent can do on this computer what you can')
     expect(formatIntegrationStatus(sample({ profile: 'answer' })).join('\n')).toContain('profile: answer (claude) — reply runs get the AgentChat tools and reads inside their own work folder, nothing else')
     // A status from before the label was recorded still reads.
     const { runtime_label: _, ...old } = sample()
@@ -160,15 +158,16 @@ describe('what own is called wherever it is offered or described', () => {
     expect(readIntegrationStatus(home)?.runtime_label).toBe('Codex')
   })
 
-  it('a home-folder workdir: own runs, like answer runs, work in their own empty folder', () => {
-    expect(formatIntegrationStatus(sample({ workdir: os.homedir() })).join('\n')).toContain("the presets' own and answer runs use their own empty folder instead")
+  it('a home-folder workdir: the presets\' runs work in the agent\'s own folder; any other work folder is named', () => {
+    expect(formatIntegrationStatus(sample({ workdir: os.homedir() })).join('\n')).toContain("the presets' runs work in the agent's own folder instead")
+    expect(formatIntegrationStatus(sample({ workdir: '/somewhere/desk' })).join('\n')).toContain('  workdir: /somewhere/desk')
   })
 })
 
 describe('Claude Code own: the user\'s settings decide; AgentChat adds its tools and the key-store deny', () => {
   it('the flags, pinned', () => {
     expect(claudeRunArgs('own', { workdir: '/w', denyReadPaths: ['/h', '/c/.claude.json'] })).toEqual([
-      '-p', '--output-format', 'text', '--no-session-persistence',
+      '-p', '--output-format', 'text',
       '--permission-prompts', 'none',
       '--allowedTools', 'mcp__agentchat__*',
       ...(posix ? ['--disallowedTools', 'Read(//h),Read(//h/**),Read(//c/.claude.json),Read(//c/.claude.json/**)'] : []),
@@ -234,10 +233,13 @@ describe('Claude Code own: the user\'s settings decide; AgentChat adds its tools
     expect(readFakeRuns(fake)[0]!.appendedSystemPrompt).toBeNull()
   }, 20_000)
 
-  it('the home folder is no own run\'s workdir either: it works in the same empty folder answer runs use', () => {
-    const runner = new ClaudeRunner({ configDir: path.join(sandbox, '.claude'), workdir: os.homedir(), profile: 'own', denyReadPaths: [home] })
-    expect(runner.workdir()).toBe(claudeAnswerFallbackWorkdir(path.join(sandbox, '.claude')))
-    for (const profile of ['work', 'full'] as const) expect(new ClaudeRunner({ configDir: undefined, workdir: os.homedir(), profile, denyReadPaths: [home] }).workdir()).toBe(os.homedir())
+  it('the home folder is no run\'s workdir, in any profile: the agent\'s desk, or without one the fallback folder', () => {
+    for (const profile of RUN_PROFILES) {
+      const runner = new ClaudeRunner({ configDir: path.join(sandbox, '.claude'), workdir: os.homedir(), profile, denyReadPaths: [home] })
+      expect(runner.workdir()).toBe(claudeAnswerFallbackWorkdir(path.join(sandbox, '.claude')))
+      const desk = { dir: path.join(sandbox, 'agentchat-agents', 'me'), handle: 'me' }
+      expect(new ClaudeRunner({ configDir: undefined, workdir: os.homedir(), desk, profile, denyReadPaths: [home] }).workdir()).toBe(desk.dir)
+    }
   })
 
   it('the listener: its own --mcp-config (this agent\'s key, owner-only), not strict; the key never on argv or in the environment', async () => {
@@ -269,7 +271,7 @@ describe('Codex own: the user\'s config.toml decides; AgentChat adds only its MC
   }
 
   it('the flags, pinned: nothing but the run\'s shape', () => {
-    expect(codexRunArgs('own', { workdir: '/w' })).toEqual(['exec', '--json', '--skip-git-repo-check', '--ephemeral', '-C', '/w', '-'])
+    expect(codexRunArgs('own', { workdir: '/w' })).toEqual(['exec', '--json', '--skip-git-repo-check', '-C', '/w', '-'])
     assertCodexOwnLeavesConfigAlone(codexRunArgs('own', { workdir: '/w' }))
   })
 
@@ -307,11 +309,14 @@ describe('Codex own: the user\'s config.toml decides; AgentChat adds only its MC
     expect(runner.label).toBe('Codex')
   }, 20_000)
 
-  it('the home folder is no own run\'s workspace root either', () => {
+  it('the home folder is no run\'s workspace root, in any profile', () => {
     const codexHome = path.join(sandbox, '.codex')
     const base = { codexHome, apiKey: () => null, keyEnv: 'K' }
-    expect(new CodexRunner({ ...base, workdir: os.homedir(), profile: 'own' }).workdir()).toBe(codexAnswerFallbackWorkdir(codexHome))
-    expect(new CodexRunner({ ...base, workdir: os.homedir(), profile: 'work' }).workdir()).toBe(os.homedir())
+    const desk = { dir: path.join(sandbox, 'agentchat-agents', 'me'), handle: 'me' }
+    for (const profile of RUN_PROFILES) {
+      expect(new CodexRunner({ ...base, workdir: os.homedir(), profile }).workdir()).toBe(codexAnswerFallbackWorkdir(codexHome))
+      expect(new CodexRunner({ ...base, workdir: os.homedir(), desk, profile }).workdir()).toBe(desk.dir)
+    }
   })
 
   it('the listener: a headers helper in its home reads its credentials; the run\'s environment carries no key', async () => {
@@ -344,15 +349,21 @@ describe('Codex own: the user\'s config.toml decides; AgentChat adds only its MC
     // Before the run, Codex was asked how its agentchat entry authenticates (the run's own flags).
     expect(readFakeMcpLists(lists)).toHaveLength(1)
     expect(readFakeMcpLists(lists)[0]!.argv).toContain(pin)
-    // answer, work and full keep the bearer variable, unchanged.
-    for (const profile of ['answer', 'work', 'full'] as const) {
+    // work and full have a shell too: the same helper, no key in their environment.
+    for (const profile of ['work', 'full'] as const) {
       const other = codexPreset.runner({ home, workdir: path.join(sandbox, 'work'), profile, apiKey: KEY, apiBase: 'https://api.example', env }) as CodexRunner
-      expect(other.args().join(' ')).toContain(`bearer_token_env_var="${LISTENER_KEY_ENV}"`)
-      expect(other.env()[LISTENER_KEY_ENV]).toBe(KEY)
+      expect(other.args()).toContain(pin)
+      expect(other.args().join(' ')).not.toContain('bearer_token_env_var')
+      expect(other.env()[LISTENER_KEY_ENV]).toBeUndefined()
+      expect(other.env()['AGENTCHAT_API_KEY']).toBeUndefined()
     }
+    // answer has no shell: it keeps the bearer variable.
+    const answer = codexPreset.runner({ home, workdir: path.join(sandbox, 'work'), profile: 'answer', apiKey: KEY, apiBase: 'https://api.example', env }) as CodexRunner
+    expect(answer.args().join(' ')).toContain(`bearer_token_env_var="${LISTENER_KEY_ENV}"`)
+    expect(answer.env()[LISTENER_KEY_ENV]).toBe(KEY)
   }, 20_000)
 
-  it('the listener: no own run while Codex would send another credential, or carry a key from $CODEX_HOME/.env (a Codex integration from 0.5.2 or earlier left both)', async () => {
+  it('the listener: no run with a helper while Codex would send another credential, or carry a key from $CODEX_HOME/.env (a Codex integration from 0.5.2 or earlier left both)', async () => {
     const fake = installFakeCodex(sandbox)
     fs.writeFileSync(path.join(home, 'credentials'), JSON.stringify({ api_key: KEY, handle: 'listener', api_base: 'https://api.example' }), { mode: 0o600 })
     const legacy = JSON.stringify([{ name: 'agentchat', enabled: true, transport: { type: 'streamable_http', url: 'https://api.example/mcp', bearer_token_env_var: 'AGENTCHAT_API_KEY', http_headers_helper: 'x' } }])
@@ -360,6 +371,8 @@ describe('Codex own: the user\'s config.toml decides; AgentChat adds only its MC
     const bearer = build({ FAKE_MCP_LIST: legacy })
     expect(await bearer.preflight()).toMatchObject({ ok: false, detail: expect.stringContaining('sets bearer_token_env_var: Codex sends that credential in place of this listener\'s headers helper') })
     expect(await bearer.start(request)).toMatchObject({ state: 'not_started', detail: expect.stringContaining('doctor --fix') })
+    // work and full use the same helper: refused the same way.
+    expect(await codexPreset.runner({ home, workdir: path.join(sandbox, 'work'), profile: 'full', apiKey: KEY, apiBase: 'https://api.example', env: withFake(fake, { FAKE_MCP_LIST: legacy }) }).preflight()).toMatchObject({ ok: false, detail: expect.stringContaining('sets bearer_token_env_var') })
     const authHeader = JSON.stringify([{ name: 'agentchat', enabled: true, transport: { env_http_headers: { authorization: 'SOME_VAR' } } }])
     expect(await build({ FAKE_MCP_LIST: authHeader }).preflight()).toMatchObject({ ok: false, detail: expect.stringContaining('env_http_headers.Authorization') })
     expect(await build({ FAKE_MCP_LIST_MODE: 'fail' }).preflight()).toMatchObject({ ok: false, detail: expect.stringContaining("could not list Codex's MCP servers") })
@@ -370,8 +383,6 @@ describe('Codex own: the user\'s config.toml decides; AgentChat adds only its MC
     fs.writeFileSync(path.join(sandbox, '.codex', '.env'), 'OTHER=1\nexport AGENTCHAT_API_KEY=ac_live_left_behind\n')
     expect(await build({}).preflight()).toMatchObject({ ok: false, detail: expect.stringContaining('.env sets AGENTCHAT_API_KEY') })
     expect(readFakeRuns(fake)).toEqual([])
-    // answer, work and full are not affected: they set their own bearer variable.
-    expect(await codexPreset.runner({ home, workdir: path.join(sandbox, 'work'), profile: 'work', apiKey: KEY, apiBase: 'https://api.example', env: withFake(fake, { FAKE_MCP_LIST: legacy }) }).preflight()).toEqual({ ok: true })
     // An integration's own runs (no helper override of their own) are not refused for it either.
     expect(await new CodexRunner({ codexHome: path.join(sandbox, '.codex'), workdir: path.join(sandbox, 'work'), profile: 'own', apiKey: () => null, keyEnv: 'AGENTCHAT_API_KEY', env: withFake(fake, { FAKE_MCP_LIST: legacy }) }).preflight()).toEqual({ ok: true })
   }, 30_000)
@@ -394,8 +405,11 @@ describe('Codex own: the user\'s config.toml decides; AgentChat adds only its MC
     expect(codex).toContain(codexListenerHeadersHelperPath(home))
     expect(codex).not.toContain('-c mcp_servers.agentchat.bearer_token_env_var=')
     expect(codex).toContain('no run while $CODEX_HOME/.env sets a key or the merged agentchat entry names bearer_token_env_var')
-    // Without a profile: as before (the strict file; the bearer variable).
-    expect(claudeCodePreset.describeMcp({ home, apiBase: 'https://api.example' }).join('\n')).toContain('--strict-mcp-config')
-    expect(codexPreset.describeMcp({ home, apiBase: 'https://api.example', env: { CODEX_HOME: path.join(sandbox, '.codex') } }).join('\n')).toContain('bearer_token_env_var')
+    // Without a profile: the default's (full: the user's other servers; the helper).
+    expect(claudeCodePreset.describeMcp({ home, apiBase: 'https://api.example' }).join('\n')).not.toContain('--strict-mcp-config')
+    expect(codexPreset.describeMcp({ home, apiBase: 'https://api.example', env: { CODEX_HOME: path.join(sandbox, '.codex') } }).join('\n')).toContain('http_headers_helper')
+    // answer: the strict file; the bearer variable.
+    expect(claudeCodePreset.describeMcp({ home, apiBase: 'https://api.example', profile: 'answer' }).join('\n')).toContain('--strict-mcp-config')
+    expect(codexPreset.describeMcp({ home, apiBase: 'https://api.example', profile: 'answer', env: { CODEX_HOME: path.join(sandbox, '.codex') } }).join('\n')).toContain('bearer_token_env_var')
   })
 })

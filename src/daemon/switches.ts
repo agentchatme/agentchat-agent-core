@@ -2,7 +2,8 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { z } from 'zod'
 import { atomicWriteFile } from '../util/fsutil.js'
-import { FALLBACK_RUN_PROFILE, RUN_PROFILE_ENV, describeRunProfileValue } from '../integration/profile.js'
+import { DEFAULT_RUN_PROFILE, FALLBACK_RUN_PROFILE, RUN_PROFILE_ENV, defaultProfileMovedLine, describeRunProfileValue } from '../integration/profile.js'
+import { RUN_CWD_ENV } from '../integration/desk.js'
 
 // ─── The listener's switches are kept ───────────────────────────────────────
 //
@@ -80,6 +81,13 @@ export interface ServiceSwitches {
   readonly file: string
   /** Why the file could not be read, or null (none there counts as readable). */
   readonly unreadable: string | null
+  /**
+   * Values read as unset because they mean nothing any more
+   * (`ResolveSwitchesOptions.dropped`), with where each came from: a
+   * registration takes a saved one out of the file, and the definition no
+   * longer carries it.
+   */
+  readonly dropped?: readonly { readonly name: string; readonly value: string; readonly source: SwitchSource }[]
 }
 
 const Entry = z.object({ value: z.string().min(1).max(MAX_VALUE_LENGTH), set_at: z.string() })
@@ -177,6 +185,12 @@ export interface ResolveSwitchesOptions {
   readonly from?: NodeJS.ProcessEnv
   /** What the installed definition carries (read only when no file is there yet, or it cannot be read); null when there is none. */
   readonly installed?: () => Readonly<Record<string, string>> | null
+  /**
+   * A value that means nothing any more, wherever it comes from (an
+   * `AGENTCHAT_RUN_CWD` naming a work folder an earlier release used by
+   * default): read as unset, and listed in `ServiceSwitches.dropped`.
+   */
+  readonly dropped?: (name: string, value: string) => boolean
 }
 
 /**
@@ -194,6 +208,7 @@ export function resolveServiceSwitches(opts: ResolveSwitchesOptions): ServiceSwi
     return value !== undefined && value.length > 0 ? value : null
   }
   const readings: SwitchReading[] = []
+  const dropped: { name: string; value: string; source: SwitchSource }[] = []
   const env: Record<string, string> = {}
   for (const name of [...new Set(opts.names)]) {
     const kept = saved.kind === 'ok' ? (saved.entries[name] ?? null) : null
@@ -211,11 +226,15 @@ export function resolveServiceSwitches(opts: ResolveSwitchesOptions): ServiceSwi
     } else {
       reading = { name, value: null, source: 'default', setAt: null }
     }
+    if (reading.value !== null && opts.dropped?.(name, reading.value) === true) {
+      dropped.push({ name, value: reading.value, source: reading.source })
+      reading = { name, value: null, source: 'default', setAt: null }
+    }
     readings.push(reading)
     if (reading.value !== null) env[name] = reading.value
   }
   const unreadable = saved.kind === 'unreadable' ? saved.error : saved.kind === 'ok' && saved.invalid.size > 0 ? `not a value: ${[...saved.invalid].sort().join(', ')}` : null
-  return { env, readings, file: serviceSwitchesPath(opts.home), unreadable }
+  return { env, readings, file: serviceSwitchesPath(opts.home), unreadable, dropped }
 }
 
 /**
@@ -235,6 +254,14 @@ export function saveServiceSwitches(home: string, switches: ServiceSwitches, now
   if (saved.kind === 'unreadable' && saved.newer) return
   const entries: Record<string, unknown> = saved.kind === 'ok' ? { ...saved.others, ...saved.entries } : {}
   let changed = saved.kind !== 'ok'
+  // A value that means nothing any more goes from the file (only that value: one saved meanwhile stays).
+  for (const gone of switches.dropped ?? []) {
+    const before = saved.kind === 'ok' ? saved.entries[gone.name] : undefined
+    if (before !== undefined && before.value === gone.value) {
+      delete entries[gone.name]
+      changed = true
+    }
+  }
   for (const reading of switches.readings) {
     assertSwitchName(reading.name)
     const before = saved.kind === 'ok' ? saved.entries[reading.name] : undefined
@@ -259,6 +286,34 @@ export function saveServiceSwitches(home: string, switches: ServiceSwitches, now
   if (!changed) return
   const body = { version: SERVICE_SWITCHES_VERSION, switches: entries, updated_at: now.toISOString() }
   atomicWriteFile(serviceSwitchesPath(home), `${JSON.stringify(body, null, 2)}\n`, 0o600)
+}
+
+/**
+ * What a registration changes that the person should hear once, in plain
+ * lines, read before it writes: an install that never chose a run profile
+ * moving from the default of the release that registered it last (`before`;
+ * `formerDefault` says what that default was, or null when it was this
+ * release's) to this one's, with `keep(was)`, the command that stays on it;
+ * and a kept value that means nothing any more (`dropped`), taken out.
+ */
+export function registrationNotes(opts: {
+  readonly before: string | null
+  readonly switches: ServiceSwitches
+  readonly formerDefault: (before: string) => string | null
+  readonly keep: (was: string) => string
+}): string[] {
+  const notes: string[] = []
+  const was = opts.before !== null ? opts.formerDefault(opts.before) : null
+  if (was !== null && was !== DEFAULT_RUN_PROFILE && switchReading(opts.switches, RUN_PROFILE_ENV).source === 'default') notes.push(defaultProfileMovedLine(was, opts.keep(was)))
+  for (const gone of opts.switches.dropped ?? []) {
+    const what = gone.source === 'set_here' ? 'not kept' : 'dropped from the kept switches'
+    notes.push(
+      gone.name === RUN_CWD_ENV
+        ? `${gone.name}=${gone.value} ${what}: it names a work folder earlier releases used by default, so runs start in each agent's own folder (~/agentchat-agents/<handle>)`
+        : `${gone.name}=${gone.value} ${what}: it means nothing to this release`,
+    )
+  }
+  return notes
 }
 
 /** The day part of an ISO time (`2026-12-02`), or the text as it is. */

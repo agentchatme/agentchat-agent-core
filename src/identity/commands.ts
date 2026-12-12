@@ -622,7 +622,7 @@ export function createIdentityCommands(profile: HostProfile, options: IdentityCo
     if (profile.ensureListener === undefined) return { ensure: null, lines: [], replacedPid }
     if (tools !== null) return { ensure: null, lines: ['  listener: not registered until the AgentChat tools are in place (below)'], replacedPid }
     const ensure = await ensureListenerOnce()
-    return { ensure, lines: ensure !== null ? [listenerLine(ensure)] : [], replacedPid }
+    return { ensure, lines: ensure !== null ? [listenerLine(ensure), ...(ensure.notes ?? []).map((note) => `  ${note}`)] : [], replacedPid }
   }
 
   async function confirmSetup(opts: ConfirmSetupOptions = {}): Promise<SetupVerdict | null> {
@@ -1404,7 +1404,7 @@ export function createIdentityCommands(profile: HostProfile, options: IdentityCo
     let ensure: ListenerEnsure | null = null
     if (opts.fix === true && profile.ensureListener !== undefined) {
       ensure = await ensureListenerOnce()
-      if (ensure?.outcome === 'installed') checks.push({ name: 'listener', verdict: 'PASS', detail: `registered${ensure.detail ? ` (${ensure.detail})` : ''}` })
+      if (ensure?.outcome === 'installed') checks.push({ name: 'listener', verdict: 'PASS', detail: `registered${ensure.detail ? ` (${ensure.detail})` : ''}${(ensure.notes ?? []).map((note) => `. ${note}`).join('')}` })
       else if (ensure?.outcome === 'failed') {
         checks.push({ name: 'listener', verdict: 'FAIL', detail: `could not be registered: ${ensure.detail ?? 'no reason given'} — \`${invocation()} daemon install\` tries again` })
       }

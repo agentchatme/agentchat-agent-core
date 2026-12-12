@@ -127,21 +127,41 @@ describe('integration status file', () => {
     expect(lines).not.toMatch(/doorbell|knock/i)
   })
 
-  it('says plainly what work and full mean for the machine; answer carries no warning', () => {
-    expect(formatIntegrationStatus(sample()).join('\n')).not.toContain("peers' messages")
-    for (const profile of ['work', 'full']) {
-      const line = formatIntegrationStatus(sample({ profile })).join('\n').split('\n').find((l) => l.includes('profile:'))
-      expect(line).toContain(`profile: ${profile} (fake) — `)
-      expect(line).toContain("runs started by peers' messages can read and change this machine")
-    }
+  it('says plainly what each profile does, with no warning', () => {
+    const lineOf = (profile: string): string | undefined => formatIntegrationStatus(sample({ profile })).join('\n').split('\n').find((l) => l.includes('profile:'))
+    expect(lineOf('full')).toBe('  profile: full (fake) — your agent can do on this computer what you can')
+    expect(lineOf('work')).toBe('  profile: work (fake) — reply runs get the shell, edits and the web in their work folder, with anything that would ask refused')
+    for (const profile of ['own', 'answer', 'work', 'full']) expect(lineOf(profile)).not.toMatch(/WARN|peers' messages|careful|danger/i)
   })
 
   it('says where the texts came from when they are cached, or missing', () => {
     expect(formatIntegrationStatus(sample({ texts: { source: 'cache', fetched_at: new Date(Date.now() - 86_400_000 * 2).toISOString(), version: '1', manual_version: '2.1.2' } })).join('\n')).toContain(
       'texts: from the identity-home cache (v1, manual 2.1.2, fetched 2 day(s) ago',
     )
-    expect(formatIntegrationStatus(sample({ texts: { source: 'none', fetched_at: null, version: null, manual_version: null } })).join('\n')).toContain('texts: not fetched yet')
+    expect(formatIntegrationStatus(sample({ texts: { source: 'none', fetched_at: null, version: null, manual_version: null } })).join('\n')).toContain('texts: not fetched yet (GET /v1/texts unreachable')
     expect(formatIntegrationStatus(sample({ texts: null })).join('\n')).toContain('texts: not fetched yet')
+  })
+
+  it('a daemon that never started serving (stopped at its start gate) never asked for the texts: says that, not "unreachable"', () => {
+    const lines = formatIntegrationStatus(sample({ socket: 'idle', texts: null, last_error: 'claude: claude is not signed in (run `claude` once and sign in)' })).join('\n')
+    expect(lines).toContain('texts: not fetched yet — the daemon has not started serving (claude: claude is not signed in')
+    expect(lines).not.toContain('unreachable')
+  })
+
+  it('the profile line is the runner\'s own words when it gave them (runtime-aware: root, a runtime without a file tool)', () => {
+    const line = formatIntegrationStatus(sample({ profile: 'full', profile_line: "runs as root: Claude Code doesn't allow its bypass mode for root" }))
+      .find((l) => l.includes('profile:'))
+    expect(line).toBe("  profile: full (fake) — runs as root: Claude Code doesn't allow its bypass mode for root")
+  })
+
+  it('re-wake: "connecting" until the socket is up; what the server offers once it is', () => {
+    const rewake = (over: Partial<IntegrationStatus>): string | undefined => formatIntegrationStatus(sample(over)).find((l) => l.includes('re-wake'))
+    expect(rewake({ socket: 'connecting', capabilities: null })).toBe('  re-wake: not known yet — the socket is connecting')
+    // A status written by the last connection, read while the next one connects: still not known.
+    expect(rewake({ socket: 'reconnecting', capabilities: ['ack'] })).toBe('  re-wake: not known yet — the socket is connecting')
+    expect(rewake({ socket: 'ready', capabilities: ['ack', 'heartbeat', 'rewake'] })).toContain('re-wake: the server wakes this agent again')
+    expect(rewake({ socket: 'ready', capabilities: ['ack', 'heartbeat'] })).toContain('re-wake: not offered by this server')
+    expect(rewake({ socket: 'off', capabilities: null })).toBeUndefined()
   })
 
   it('shows a refused key as socket blocked with the close as the last error', () => {
@@ -172,8 +192,8 @@ describe('integration status file', () => {
 })
 
 describe('profile and switches', () => {
-  it('defaults to own; an unknown value is answer (fail-safe)', () => {
-    expect(resolveRunProfile({})).toBe('own')
+  it('defaults to full; an unknown value is answer (fail-safe)', () => {
+    expect(resolveRunProfile({})).toBe('full')
     expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: 'WORK' })).toBe('work')
     expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: 'full' })).toBe('full')
     expect(resolveRunProfile({ AGENTCHAT_RUN_PROFILE: 'yolo' })).toBe('answer')
@@ -190,10 +210,10 @@ describe('profile and switches', () => {
     expect(integrationDisabled({})).toBe(false)
   })
 
-  it('the run budget defaults to 10 minutes and is bounded', () => {
-    expect(resolveRunBudgetMs({})).toBe(600_000)
+  it('the run budget defaults to 50 minutes (under the server\'s 60-minute delivered-unanswered rule) and is bounded at 2 hours', () => {
+    expect(resolveRunBudgetMs({})).toBe(50 * 60_000)
     expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: '120000' })).toBe(120_000)
-    expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: '5' })).toBe(600_000)
+    expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: '5' })).toBe(50 * 60_000)
     expect(resolveRunBudgetMs({ AGENTCHAT_RUN_BUDGET_MS: String(10 * 3_600_000) })).toBe(2 * 3_600_000)
   })
 })

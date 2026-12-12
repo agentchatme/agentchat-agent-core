@@ -613,6 +613,7 @@ export class Integration {
       runtime_label: this.options.runner.label ?? null,
       handle: this.options.cfg.handle,
       profile: this.options.profile,
+      profile_line: this.options.runner.profileLine ?? null,
       workdir: this.options.cfg.workdir,
       standby: null,
       runs_failing: this.runsFailing,
@@ -699,6 +700,13 @@ export class Integration {
     } catch (err) {
       log.warn(`run pointer: the integration's pointer function threw (${err instanceof Error ? err.message : String(err)}); the run starts without the line`)
     }
+    // The runner's line of facts for this run, right after the served text (only where it has no place of its own: a Codex config with its own developer_instructions).
+    let note = ''
+    try {
+      note = this.options.runner.runNote?.() ?? ''
+    } catch (err) {
+      log.warn(`run note: the runner's runNote threw (${err instanceof Error ? err.message : String(err)}); the run starts without the line`)
+    }
     let outcome: RunOutcome
     // A run under way says more than a re-check would: none starts its model
     // call meanwhile, and one under way stops for it.
@@ -710,8 +718,8 @@ export class Integration {
           kind,
           ...(conversationId !== undefined ? { conversationId } : {}),
           wake,
-          // No pointer, no trailing blank lines.
-          prompt: pointer.trim().length > 0 ? `${request.prompt}\n\n${pointer}` : request.prompt,
+          // The served text, then the runner's line, then the pointer; nothing empty, no trailing blank lines.
+          prompt: [request.prompt, note, pointer].filter((part, i) => i === 0 || part.trim().length > 0).join('\n\n'),
           runId,
           ...(identityLine !== undefined && identityLine.trim().length > 0 ? { identityLine } : {}),
           budgetMs,

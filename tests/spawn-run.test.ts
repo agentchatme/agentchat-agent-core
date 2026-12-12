@@ -44,6 +44,13 @@ const alive = (pid: number): boolean => {
 }
 
 describe('spawnRun', () => {
+  it('every run says it is one a listener started (AGENTCHAT_LISTENER_RUN=1), whatever the environment it was given', async () => {
+    const marker = path.join(dir, 'marker.txt')
+    const outcome = await run(script(`require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(process.env.AGENTCHAT_LISTENER_RUN)); process.stdout.write('x')`))
+    expect(outcome).toMatchObject({ state: 'ok' })
+    expect(fs.readFileSync(marker, 'utf-8')).toBe('1')
+  })
+
   it('exit 0 is ok, and the output is discarded', async () => {
     const outcome = await run(script("process.stdout.write('peer text that must not be kept'); process.exit(0)"))
     expect(outcome).toMatchObject({ state: 'ok', exitCode: 0 })

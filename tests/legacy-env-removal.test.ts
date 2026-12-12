@@ -47,6 +47,7 @@ const CURRENT = new Set([
   'AGENTCHAT_INTEGRATION',
   'AGENTCHAT_RUN_PROFILE',
   'AGENTCHAT_RUN_BUDGET_MS',
+  'AGENTCHAT_RUN_CWD',
   'AGENTCHAT_RUN_MAX_BUDGET_USD',
   'AGENTCHAT_LISTENER_API_KEY',
   'AGENTCHAT_SERVICE_DRY_RUN',
@@ -55,6 +56,8 @@ const CURRENT = new Set([
   'AGENTCHAT_WAKE_KIND',
   'AGENTCHAT_RUN_ID',
   'AGENTCHAT_CONVERSATION_ID',
+  // Set in every run a listener starts (`spawnRun`), read by the session-start note script: silent in those runs.
+  'AGENTCHAT_LISTENER_RUN',
   // A test and headless-install knob (do not start the Windows launcher now), not an old spelling of anything.
   'AGENTCHATD_SERVICE_NO_START',
 ])

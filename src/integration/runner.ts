@@ -129,6 +129,13 @@ export interface RunRunner {
    */
   readonly label?: string
   /**
+   * What this runner's runs may do, in one plain line, as `status` says it
+   * after the profile's name — in the runtime's own terms (a Claude Code
+   * `full` run as root, a Codex `answer` run without a file tool). Optional:
+   * without it, `describeRunProfile` says it.
+   */
+  readonly profileLine?: string
+  /**
    * Is the runtime usable right now (binary present, signed in)? Called
    * before the socket is held: an integration whose runtime is not usable
    * holds no socket, and the supervisor asks again with a backoff.
@@ -181,6 +188,17 @@ export interface RunRunner {
    * `signal` aborts. Never throws.
    */
   checkCommand?(options?: RunPreflightOptions): Promise<RunPreflight>
+  /**
+   * One line of facts for the next run's prompt, which the engine puts right
+   * after the served run text (before the manual pointer), or null for none.
+   * The presets give their line of facts in the runtime's own instruction
+   * layer instead (Claude Code's appended system prompt, Codex's developer
+   * instructions), so the prompt stays the served text; Codex uses this only
+   * where the person's config sets `developer_instructions`, which a run never
+   * overrides. Asked once per run, never for a runtime or command check.
+   * Optional; a throw costs the line, never the run.
+   */
+  runNote?(): string | null
 }
 
 /** The agent a runner's runs act as: what a `RunnerFactory` is given for each identity the integration serves. */
@@ -207,6 +225,8 @@ export interface RunnerFactory {
   readonly name: string
   /** See `RunRunner.label`; for status before any identity is known. */
   readonly label?: string
+  /** See `RunRunner.profileLine`; for status before any identity is known. */
+  readonly profileLine?: string
   create(identity: RunnerIdentity): RunRunner
 }
 

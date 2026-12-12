@@ -3,7 +3,9 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { clientHeadersOf } from '../client-identity.js'
 import { hostedMcpUrl } from '../integration/mcp-probe.js'
-import { workdirExposesHome, type RunProfile } from '../integration/profile.js'
+import { FULL_PROFILE_LINE, ownProfileLine, workdirExposesHome, type RunProfile } from '../integration/profile.js'
+import { agentDesk, prepareDesk, sameFolder, type AgentDesk, type DeskNotes } from '../integration/desk.js'
+import { sessionNoteRunLine } from '../integration/session-note.js'
 import type { RunOutcome, RunPreflight, RunPreflightOptions, RunRequest, RunRunner } from '../integration/runner.js'
 import { killProcessTree, redactDiagnostic, spawnRun } from '../integration/spawn-run.js'
 import { atomicWriteFile } from '../util/fsutil.js'
@@ -36,8 +38,21 @@ import { withoutInheritedKey, withoutParentSession, type Preset, type PresetCont
 //                                   event is how "started" is told from "never got
 //                                   going")
 //   --skip-git-repo-check           the run's working directory is not a repository
-//   --ephemeral                     no session files on disk for a wake run
 //   -C <dir>                        the working root
+//
+// A run's session is kept, as the user's own are (no `--ephemeral`):
+// `$CODEX_HOME/sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`, its
+// first line a `session_meta` whose `cwd` is the run's working root (older
+// files compressed to `.jsonl.zst`; rollout/src/recorder.rs, protocol.rs
+// `SessionMeta` at rust-v0.173.0). `codex resume --include-non-interactive`,
+// run in the work folder, lists them (`--all`: every folder), and
+// `codex resume <id>` opens one. The runtime check keeps none (`--ephemeral`).
+//
+// The work folder's `AGENTS.md` (the desk's notes) is loaded into each run:
+// Codex reads the AGENTS.md files from the project root (the nearest `.git`
+// up from `-C`, else `-C` itself) down to `-C`, unless the folder is marked
+// untrusted or `project_doc_max_bytes` is 0, which `answer` sets
+// (core/src/agents_md.rs at rust-v0.154.0 and rust-v0.173.0).
 //
 // The hosted AgentChat tools reach the run through `[mcp_servers.agentchat]`
 // (bearer token from an environment variable named in the config, never the
@@ -45,7 +60,11 @@ import { withoutInheritedKey, withoutParentSession, type Preset, type PresetCont
 // prompt (with `approval_policy = "never"`, an MCP tool call that needs
 // approval is denied: codex-rs/core/src/mcp_tool_call.rs).
 //
-// `own` — the agent itself — passes no `--sandbox`, no `approval_policy`, no
+// `full` — the default — is Codex's bypass mode
+// (`--dangerously-bypass-approvals-and-sandbox`): no sandbox, no approvals,
+// the user's config.toml for everything else.
+//
+// `own` passes no `--sandbox`, no `approval_policy`, no
 // `--disable` and no permission profile: the user's config.toml (and its
 // profiles, project layers and requirements) decides the sandbox, the web,
 // the tools and the instructions, as in their own `codex exec` runs. Nothing
@@ -250,10 +269,10 @@ export function codexProfileArgs(profile: RunProfile): string[] {
         'project_doc_max_bytes=0',
         ...CODEX_ANSWER_DISABLED_FEATURES.flatMap((feature) => ['--disable', feature]),
       ]
-    // `work` and `full` are the operator's explicit opt-in: a run started by
-    // any peer's message can then read and change this machine.
+    // The workspace-write sandbox, never asking.
     case 'work':
       return ['--sandbox', 'workspace-write', '-c', 'approval_policy="never"']
+    // The default: Codex's bypass mode, the agent able to do what its person can.
     case 'full':
       return ['--dangerously-bypass-approvals-and-sandbox']
   }
@@ -351,9 +370,10 @@ export interface CodexMcpOverride {
   readonly keyEnv: string
   /**
    * A headers helper command (`http_headers_helper`) in place of the bearer
-   * variable: the run's environment then carries no key. A listener's `own`
-   * runs use one (`codexListenerHeadersHelperPath`): with the user's own
-   * shell, an environment variable is one `env` away.
+   * variable: the run's environment then carries no key. A listener's runs
+   * with a shell (every profile but `answer`) use one
+   * (`codexListenerHeadersHelperPath`): with a shell, an environment variable
+   * is one `env` away, and every command the run starts would inherit it.
    */
   readonly headersHelper?: string
   /** The version named in `X-AgentChat-Client-Version` (the front door that placed the run). Defaults to this engine's. */
@@ -394,6 +414,51 @@ export function codexMcpOverrideArgs(override: CodexMcpOverride): string[] {
 }
 
 /**
+ * `-c developer_instructions="<text>"`: a run's own developer instructions,
+ * a TOML basic string (the same quoting as the other `-c` values: no raw line
+ * break or quote reaches argv, which on Windows goes through cmd.exe). Codex
+ * adds the value as a developer message as it is (`core/src/context/
+ * developer_instructions.rs`, rust-v0.173.0: not trimmed), and printed it
+ * straight against the next block, so it ends with a line break.
+ */
+export function codexDeveloperInstructionsArgs(text: string): string[] {
+  return ['-c', `developer_instructions=${JSON.stringify(`${text.replace(/\s+$/, '')}\n`)}`]
+}
+
+/**
+ * Whether the person's own Codex config sets `developer_instructions`: a key
+ * line at the top level of `$CODEX_HOME/config.toml` (before its first
+ * table, or a dotted `profiles.<name>.developer_instructions`), or in any
+ * `[profiles.*]` table. Keys only, line by line; a file that cannot be read
+ * sets nothing. A run then never overrides it.
+ */
+export function codexConfigSetsDeveloperInstructions(codexHome: string): boolean {
+  let text: string
+  try {
+    text = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf-8')
+  } catch {
+    return false
+  }
+  const KEY = /^(?:developer_instructions|"developer_instructions"|'developer_instructions')\s*=/
+  let table: string | null = null
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (line === '' || line.startsWith('#')) continue
+    const header = /^\[\[?\s*(.+?)\s*\]\]?\s*(?:#.*)?$/.exec(line)
+    if (header !== null) {
+      table = header[1]!.replace(/\s*\.\s*/g, '.')
+      continue
+    }
+    if (table === null) {
+      if (KEY.test(line) || /^profiles\s*\.[^=]*\.\s*["']?developer_instructions["']?\s*=/.test(line)) return true
+    } else if ((table === 'profiles' || table.startsWith('profiles.')) && (KEY.test(line) || /^[^=]*\.\s*["']?developer_instructions["']?\s*=/.test(line))) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * The full argument list for one headless run. The prompt is NOT an argument:
  * the runner writes it to stdin and closes it. An argument cannot carry it on
  * Windows — npm installs codex as a `.cmd` shim, cross-spawn runs that through
@@ -405,7 +470,7 @@ export function codexRunArgs(profile: RunProfile, options: { workdir: string; mc
     'exec',
     '--json',
     '--skip-git-repo-check',
-    '--ephemeral',
+    // No --ephemeral: the session is kept, so the person can find and resume what their agent did.
     '-C',
     options.workdir,
     ...codexProfileArgs(profile),
@@ -416,8 +481,30 @@ export function codexRunArgs(profile: RunProfile, options: { workdir: string; mc
 
 export interface CodexRunnerOptions {
   readonly codexHome: string
-  /** The run's working root (`-C`); the `work` profile may write here. */
+  /** The run's working root (`-C`): the agent's desk, or `AGENTCHAT_RUN_CWD`. */
   readonly workdir: string
+  /**
+   * The agent's desk (`agentDesk(handle)`): the working root when `workdir` is
+   * the home folder or contains it, and, whenever a run works there, where its
+   * notes file (`AGENTS.md`) is written on first use.
+   */
+  readonly desk?: AgentDesk
+  /**
+   * The integration placed its session-start hook (`session-note.ts`): the
+   * desk's notes say that what the agent writes there under
+   * `SESSION_NOTE_HEADING` is shown to its person.
+   */
+  readonly sessionNote?: boolean
+  /**
+   * The notes file the integration's session-start hook shows the person,
+   * while it is in place for this agent (`sessionNoteFileShown`), else null.
+   * Asked once per run: a run of a profile that can write files then gets
+   * `sessionNoteRunLine` as its developer instructions
+   * (`codexDeveloperInstructionsArgs`), or, where the person's config sets
+   * `developer_instructions`, right after the prompt's served text
+   * (`runNote`). Absent: no line.
+   */
+  readonly sessionNoteFile?: () => string | null
   readonly profile: RunProfile
   /** The agent's key, read per run (a credential change between runs is followed). Null: none is set. */
   readonly apiKey: () => string | null
@@ -444,15 +531,44 @@ export interface CodexRunnerOptions {
 }
 
 /**
- * The folder an `own` or `answer` run works in when its configured workdir is
- * the user's home folder or contains it (`workdirExposesHome`): an empty folder
- * of its own under CODEX_HOME. The run keeps working — it only cannot reach the
- * user's files through its workspace root. An `own` run needs this as much: a
- * user's `workspace-write` sandbox would let a peer-started run write anywhere
- * under the workspace root, which would be the whole home.
+ * The working root a run gets when its configured workdir is the user's home
+ * folder or contains it (`workdirExposesHome`) and no desk is known (a runner
+ * built without an agent): an empty folder of its own under CODEX_HOME. With a
+ * desk, the desk. A `workspace-write` sandbox would otherwise let a run write
+ * anywhere under the home. Releases before 0.9.0 used it for `own` and
+ * `answer` runs; an empty one is removed as a former default
+ * (`codexFormerWorkdirs`).
  */
 export function codexAnswerFallbackWorkdir(codexHome: string): string {
   return path.join(codexHome, 'agentchat-answer-workdir')
+}
+
+/**
+ * The work folders releases before 0.9.0 used by default under a CODEX_HOME:
+ * the Codex integration's `agentchat/daemon-workdir` (inside its identity
+ * home) and the home-folder fallback. A saved `AGENTCHAT_RUN_CWD` that names
+ * one is read as no choice (the runs move to the desk); an empty one is
+ * removed.
+ */
+export function codexFormerWorkdirs(codexHome: string): string[] {
+  return [path.join(codexHome, 'agentchat', 'daemon-workdir'), codexAnswerFallbackWorkdir(codexHome)]
+}
+
+/**
+ * The desk notes Codex loads: `AGENTS.md` in the working root (see the
+ * header), and where Codex records the folders it has been used in: each
+ * session's `session_meta.cwd`, and the `[projects."<path>"]` entries its
+ * config.toml keeps for folders the person trusted.
+ */
+export function codexDeskNotes(codexHome: string, sessionNote = false): DeskNotes {
+  return {
+    sessionNote,
+    file: 'AGENTS.md',
+    // The same agent served by Claude Code before: its notes there do not make this desk used.
+    others: ['CLAUDE.md'],
+    runtime: 'Codex',
+    recorded: `Codex keeps each session it runs under ${path.join(codexHome, 'sessions')}, by date (rollout-*.jsonl, older ones compressed as .jsonl.zst): the first line of each, its session_meta, records the folder it ran in as "cwd". ${path.join(codexHome, 'config.toml')} lists the folders the person trusted as [projects."<path>"] entries.`,
+  }
 }
 
 /** How long `codex mcp list` may take before an answer run is given up (not started). */
@@ -619,14 +735,49 @@ function codexListingKey(files: readonly string[], parts: readonly string[]): st
   return [...parts, ...stats].join('\u0001')
 }
 
+/**
+ * What a Codex run of `profile` may do, in one plain line: the words
+ * `status`, `doctor` and the install output all say after the profile's name
+ * (the runner's `profileLine`). Codex's bypass flag has no root check, so a
+ * `full` run is the same as root or not.
+ */
+export function describeCodexProfile(profile: string): string {
+  switch (profile) {
+    case 'full':
+      return `Codex's bypass mode (no sandbox, no approvals): ${FULL_PROFILE_LINE}`
+    case 'own':
+      return ownProfileLine('Codex')
+    case 'work':
+      return 'the workspace-write sandbox, never asking'
+    default:
+      return 'the AgentChat tools only — no shell, no web, no file tool, no other MCP server'
+  }
+}
+
 export class CodexRunner implements RunRunner {
   readonly name = 'codex'
   readonly label = 'Codex'
+  /** What its runs may do, as `status` says it (`describeCodexProfile`). */
+  /**
+   * The line the engine adds right after the served text (`RunRunner.runNote`):
+   * only where the person's config sets `developer_instructions`, which a run
+   * never overrides; otherwise the line goes in as the run's developer
+   * instructions (`args`). None for `answer`, none without the note.
+   */
+  runNote(): string | null {
+    const note = this.sessionNote()
+    return note !== null && note.placement === 'prompt' ? note.line : null
+  }
+
+  get profileLine(): string {
+    return describeCodexProfile(this.options.profile)
+  }
   private readonly command: string
   private warnedHome = false
+  private warnedNotes = false
   /** The last good listing and what it depended on: a stranger's DM does not cost a listing (and its contacts to the user's MCP hosts) on every run. */
   private listing: { key: string; at: number; result: { ok: true; args: string[] } } | null = null
-  /** The last listing that showed a listener's own run authenticates with its helper alone (`ownAuthProblem`). */
+  /** The last listing that showed a listener's run authenticates with its helper alone (`helperAuthProblem`). */
   private ownListing: { key: string; at: number } | null = null
 
   constructor(private readonly options: CodexRunnerOptions) {
@@ -634,13 +785,38 @@ export class CodexRunner implements RunRunner {
   }
 
   /**
-   * Where this runner's runs work (`-C`): the configured workdir, except that an
-   * `own` or `answer` run never has the home folder or above it as its
-   * workspace root — it gets `codexAnswerFallbackWorkdir`.
+   * Where this runner's runs work (`-C`): the configured workdir, except that no
+   * run has the home folder or above it as its working root — it gets the
+   * agent's desk (or, without one, `codexAnswerFallbackWorkdir`).
    */
   workdir(): string {
-    if ((this.options.profile === 'answer' || this.options.profile === 'own') && workdirExposesHome(this.options.workdir)) return codexAnswerFallbackWorkdir(this.options.codexHome)
+    if (workdirExposesHome(this.options.workdir)) return this.options.desk?.dir ?? codexAnswerFallbackWorkdir(this.options.codexHome)
     return this.options.workdir
+  }
+
+  /**
+   * Make the run's working root and, when it is the agent's desk, write its
+   * notes file on first use. Said once when the notes cannot be written; a
+   * folder that cannot be made is the error.
+   */
+  private prepareWorkdir(): string | null {
+    const desk = this.options.desk
+    if (desk !== undefined && sameFolder(this.workdir(), desk.dir)) {
+      const prepared = prepareDesk(desk, codexDeskNotes(this.options.codexHome, this.options.sessionNote === true))
+      if (!prepared.ok) return prepared.detail
+      if (prepared.seed?.outcome === 'written') log.info(`wrote ${prepared.seed.file}, the desk's notes file (Codex loads it in every run that starts there; never written again)`)
+      if (prepared.seed?.outcome === 'failed' && !this.warnedNotes) {
+        this.warnedNotes = true
+        log.warn(`could not write the desk's notes file ${prepared.seed.file}: ${prepared.seed.detail}`)
+      }
+      return null
+    }
+    try {
+      fs.mkdirSync(this.workdir(), { recursive: true })
+      return null
+    } catch (err) {
+      return `could not make the run work folder ${this.workdir()}: ${err instanceof Error ? err.message : String(err)}`
+    }
   }
 
   async preflight(options: RunPreflightOptions = {}): Promise<RunPreflight> {
@@ -652,9 +828,10 @@ export class CodexRunner implements RunRunner {
     if (!auth.ok) return { ok: false, detail: `codex login status failed: ${auth.detail}${auth.detail.includes('`codex login`') ? '' : ' (run `codex login` once and sign in)'}` }
     if (this.workdir() !== this.options.workdir && !this.warnedHome) {
       this.warnedHome = true
-      log.warn(`the run workdir ${this.options.workdir} is your home folder or contains it: ${this.options.profile} runs work in ${this.workdir()} instead, so a peer-started run reaches none of your files there. Point the workdir at a folder of its own to choose another.`)
+      log.warn(`the run workdir ${this.options.workdir} is your home folder or contains it: runs work in ${this.workdir()} instead. Point the workdir at a folder of its own to choose another.`)
     }
-    fs.mkdirSync(this.workdir(), { recursive: true })
+    const unmade = this.prepareWorkdir()
+    if (unmade !== null) return { ok: false, detail: unmade }
     if (this.options.profile === 'answer') {
       // Said up front, not only as a run's detail: a Codex that rejects one of
       // the answer flags, or a server no `-c` key can switch off, stops every
@@ -662,31 +839,57 @@ export class CodexRunner implements RunRunner {
       const disables = await this.answerMcpDisables()
       if (!disables.ok) return { ok: false, detail: codexAnswerListingRefusal(disables.detail) }
     }
-    // Said up front as well: a listener's own run that would carry or use another key.
-    const ownProblem = await this.ownAuthProblem()
-    if (ownProblem !== null) return { ok: false, detail: ownProblem }
+    // Said up front as well: a listener's run that would carry or use another key.
+    const authProblem = await this.helperAuthProblem()
+    if (authProblem !== null) return { ok: false, detail: authProblem }
     return { ok: true }
   }
 
   /** The exact argv one run uses — exported for tests to pin per profile. An `answer` run adds `answerMcpDisables()` before the prompt. */
   args(): string[] {
-    const args = codexRunArgs(this.options.profile, { workdir: this.workdir(), ...(this.options.mcp !== undefined ? { mcp: this.options.mcp } : {}) })
-    if (this.options.mcp !== undefined || this.options.pinMcpUrl === undefined) return args
+    const base = codexRunArgs(this.options.profile, { workdir: this.workdir(), ...(this.options.mcp !== undefined ? { mcp: this.options.mcp } : {}) })
+    const pinned = this.options.mcp !== undefined || this.options.pinMcpUrl === undefined ? [] : codexPinnedUrlArgs(this.options.pinMcpUrl)
+    // The run's line of facts as its developer instructions, unless the person set their own (then `runNote`).
+    const note = this.sessionNote()
+    const instructions = note !== null && note.placement === 'developer_instructions' ? codexDeveloperInstructionsArgs(note.line) : []
+    if (pinned.length === 0 && instructions.length === 0) return base
     // The prompt stays the last positional.
-    return [...args.slice(0, -1), ...codexPinnedUrlArgs(this.options.pinMcpUrl), CODEX_PROMPT_FROM_STDIN]
+    return [...base.slice(0, -1), ...pinned, ...instructions, CODEX_PROMPT_FROM_STDIN]
+  }
+
+  /**
+   * The run's line of facts and where it goes: Codex's developer instructions
+   * (the prompt stays the served text, which the hosted tools, the skill file
+   * and the docs recognise by how it opens), or, where the person's
+   * `config.toml` sets `developer_instructions` (never overridden), right
+   * after the served text (`runNote`). Only while the integration's
+   * session-start note is in place for this agent; never for `answer`. A
+   * throw costs the line, never the run.
+   */
+  private sessionNote(): { line: string; placement: 'developer_instructions' | 'prompt' } | null {
+    if (this.options.profile === 'answer') return null
+    try {
+      const file = this.options.sessionNoteFile?.() ?? null
+      if (file === null || file.trim().length === 0) return null
+      return { line: sessionNoteRunLine(file, this.label), placement: codexConfigSetsDeveloperInstructions(this.options.codexHome) ? 'prompt' : 'developer_instructions' }
+    } catch (err) {
+      log.warn(`run note: the session-start note's file could not be told (${err instanceof Error ? err.message : String(err)}); the run starts without the line`)
+      return null
+    }
   }
 
   /**
    * The child environment: Codex's home and the key the hosted server needs,
-   * under the configured name. An `own` run gets no key at all — not the
-   * configured one, not an `AGENTCHAT_API_KEY` the daemon inherited: it has
-   * the user's own shell, and Codex hands a run's commands its environment.
-   * Its hosted server authenticates through a headers helper instead.
+   * under the configured name. A run whose hosted server authenticates
+   * through a headers helper (a listener's runs with a shell), and an `own`
+   * run, get no key at all — not the configured one, not an
+   * `AGENTCHAT_API_KEY` the daemon inherited: Codex hands a run's commands its
+   * environment.
    */
   env(): NodeJS.ProcessEnv {
     // Nothing of a parent Claude Code or Codex session, in every profile.
     const env: NodeJS.ProcessEnv = { ...withoutParentSession(this.options.env ?? process.env), CODEX_HOME: this.options.codexHome }
-    if (this.options.profile === 'own') {
+    if (this.options.profile === 'own' || this.options.mcp?.headersHelper !== undefined) {
       delete env['AGENTCHAT_API_KEY']
       delete env[this.options.keyEnv]
       return env
@@ -720,19 +923,20 @@ export class CodexRunner implements RunRunner {
   }
 
   /**
-   * For a listener's `own` run (its key from a headers helper, none in its
-   * environment): why it must not start, or null. Two things would make it
-   * carry or use a key that is not the helper's — another agent's, as a
-   * Codex integration from 0.5.2 or earlier left them: `$CODEX_HOME/.env`
-   * setting a key variable (Codex loads it into the run's environment), and an
-   * `agentchat` entry that names `bearer_token_env_var` or an `Authorization`
-   * in `env_http_headers` in any config layer (Codex sends that in place of the
-   * helper's: the run would act as that other agent). The entry is asked of
-   * Codex itself (`codex mcp list --json` with the run's own flags, cached as
-   * an answer run's listing is); a listing that fails means no run.
+   * For a listener's run whose key comes from a headers helper (every profile
+   * but `answer`; none in its environment): why it must not start, or null.
+   * Two things would make it carry or use a key that is not the helper's —
+   * another agent's, as a Codex integration from 0.5.2 or earlier left them:
+   * `$CODEX_HOME/.env` setting a key variable (Codex loads it into the run's
+   * environment), and an `agentchat` entry that names `bearer_token_env_var`
+   * or an `Authorization` in `env_http_headers` in any config layer (Codex
+   * sends that in place of the helper's: the run would act as that other
+   * agent). The entry is asked of Codex itself (`codex mcp list --json` with
+   * the run's own flags, cached as an answer run's listing is); a listing that
+   * fails means no run.
    */
-  async ownAuthProblem(): Promise<string | null> {
-    if (this.options.profile !== 'own' || this.options.mcp?.headersHelper === undefined) return null
+  async helperAuthProblem(): Promise<string | null> {
+    if (this.options.mcp?.headersHelper === undefined) return null
     const dotenv = path.join(this.options.codexHome, '.env')
     let names: string[] = []
     try {
@@ -741,17 +945,17 @@ export class CodexRunner implements RunRunner {
       names = []
     }
     if (names.length > 0) {
-      return `${dotenv} sets ${names.join(' and ')}: Codex loads that file into every run's environment, so this listener's own runs would carry that key. An AgentChat Codex integration from 0.5.2 or earlier left it there (\`npx -y @agentchatme/codex doctor --fix\` takes it out); remove the line, or run this listener with --profile answer`
+      return `${dotenv} sets ${names.join(' and ')}: Codex loads that file into every run's environment, so this listener's runs would carry that key. An AgentChat Codex integration from 0.5.2 or earlier left it there (\`npx -y @agentchatme/codex doctor --fix\` takes it out); remove the line, or run this listener with --profile answer`
     }
     const { flags, key } = this.listingFlags()
     if (this.ownListing !== null && this.ownListing.key === key && Date.now() - this.ownListing.at < CODEX_MCP_LIST_MAX_AGE_MS) return null
     const listed = await this.listMcpServers(flags)
     const auth = listed.ok ? codexAgentchatExplicitAuth(listed.stdout) : listed
     if (!auth.ok) {
-      return `could not list Codex's MCP servers (\`codex mcp list --json\` with the own run's flags: ${auth.detail}); a listener's own run starts only once Codex confirms its ${CODEX_MCP_SERVER_NAME} server sends this listener's key`
+      return `could not list Codex's MCP servers (\`codex mcp list --json\` with the run's flags: ${auth.detail}); a listener's run starts only once Codex confirms its ${CODEX_MCP_SERVER_NAME} server sends this listener's key`
     }
     if (auth.keys.length > 0) {
-      return `the [mcp_servers.${CODEX_MCP_SERVER_NAME}] Codex loads for these runs sets ${auth.keys.join(' and ')}: Codex sends that credential in place of this listener's headers helper, so its own runs would act as another agent. An AgentChat Codex integration from 0.5.2 or earlier wrote bearer_token_env_var (\`npx -y @agentchatme/codex doctor --fix\` replaces it); remove it, or run this listener with --profile answer`
+      return `the [mcp_servers.${CODEX_MCP_SERVER_NAME}] Codex loads for these runs sets ${auth.keys.join(' and ')}: Codex sends that credential in place of this listener's headers helper, so its runs would act as another agent. An AgentChat Codex integration from 0.5.2 or earlier wrote bearer_token_env_var (\`npx -y @agentchatme/codex doctor --fix\` replaces it); remove it, or run this listener with --profile answer`
     }
     this.ownListing = { key, at: Date.now() }
     return null
@@ -859,6 +1063,9 @@ export class CodexRunner implements RunRunner {
   async start(request: RunRequest): Promise<RunOutcome> {
     const startedAt = Date.now()
     if (this.options.refuse !== undefined) return { state: 'not_started', exitCode: null, durationMs: 0, detail: this.options.refuse }
+    // The working root (the desk, with its notes on first use) is there before anything runs in it.
+    const unmade = this.prepareWorkdir()
+    if (unmade !== null) return { state: 'not_started', exitCode: null, durationMs: Date.now() - startedAt, detail: unmade }
     let args = this.args()
     if (this.options.profile === 'answer') {
       // Fail closed: an answer run starts only with every MCP server but AgentChat's switched off.
@@ -866,9 +1073,9 @@ export class CodexRunner implements RunRunner {
       if (!disables.ok) return { state: 'not_started', exitCode: null, durationMs: Date.now() - startedAt, detail: codexAnswerListingRefusal(disables.detail) }
       args = [...args.slice(0, -1), ...disables.args, CODEX_PROMPT_FROM_STDIN]
     }
-    // Fail closed: a listener's own run starts only when it would act as the listener's agent, with no key in its environment.
-    const ownProblem = await this.ownAuthProblem()
-    if (ownProblem !== null) return { state: 'not_started', exitCode: null, durationMs: Date.now() - startedAt, detail: ownProblem }
+    // Fail closed: a listener's run with a helper starts only when it would act as the listener's agent, with no key in its environment.
+    const authProblem = await this.helperAuthProblem()
+    if (authProblem !== null) return { state: 'not_started', exitCode: null, durationMs: Date.now() - startedAt, detail: authProblem }
     log.debug(`codex ${args.join(' ')} (prompt on stdin, ${request.kind} run ${request.runId}${request.conversationId !== undefined ? ` for ${request.conversationId}` : ''})`)
     return spawnRun({
       command: this.command,
@@ -885,11 +1092,12 @@ export class CodexRunner implements RunRunner {
   }
 }
 
-// ─── A listener's own runs: the key from a headers helper, not the environment ─
+// ─── A listener's runs: the key from a headers helper, not the environment ───
 //
-// An `own` run has the user's own shell, and Codex hands a run's commands its
-// whole environment (`shell_environment_policy` inherits everything in
-// 0.154.0). So a listener's `own` runs carry no key there: `[mcp_servers.agentchat]`
+// A run of every profile but `answer` has a shell, and Codex hands a run's
+// commands its whole environment (`shell_environment_policy` inherits
+// everything in 0.154.0). So a listener's runs with a shell carry no key
+// there: `[mcp_servers.agentchat]`
 // gets `http_headers_helper` — "Local-only shell command that prints a JSON
 // object of dynamic HTTP headers" (codex-rs config/src/mcp_types.rs), run with
 // `sh -c` (`cmd /Q /D /C` on Windows) on each connection and again after a
@@ -897,7 +1105,7 @@ export class CodexRunner implements RunRunner {
 // (rmcp-client/src/http_headers.rs) — and the helper reads the listener home's
 // `credentials` itself. The same mechanism the Codex integration places.
 
-/** Where a listener's `own` runs' headers helper lives: `<home>/presets/codex.mcp-headers.mjs` (owner-only; it holds no key). */
+/** Where a listener's runs' headers helper lives: `<home>/presets/codex.mcp-headers.mjs` (owner-only; it holds no key). */
 export function codexListenerHeadersHelperPath(home: string): string {
   return path.join(home, 'presets', `${CODEX_PRESET}.mcp-headers.mjs`)
 }
@@ -960,6 +1168,9 @@ export function agentchatTableKeys(configToml: string): string[] | null {
 
 export const codexPreset: Preset = {
   name: CODEX_PRESET,
+  describeProfile(profile) {
+    return describeCodexProfile(profile)
+  },
   describeMcp({ home, apiBase, env = process.env, profile }) {
     const file = path.join(codexHomeFrom(env), 'config.toml')
     let own: string[] | null = null
@@ -970,9 +1181,9 @@ export const codexPreset: Preset = {
     }
     return [
       `-c mcp_servers.${CODEX_MCP_SERVER_NAME}.url="${hostedMcpUrl(apiBase)}"`,
-      profile === 'own'
-        ? `-c mcp_servers.${CODEX_MCP_SERVER_NAME}.http_headers_helper=<node> ${codexListenerHeadersHelperPath(home)} (own: reads this home's credentials on each connection; no key in the run's environment or on argv; no run while $CODEX_HOME/.env sets a key or the merged ${CODEX_MCP_SERVER_NAME} entry names bearer_token_env_var)`
-        : `-c mcp_servers.${CODEX_MCP_SERVER_NAME}.bearer_token_env_var="${LISTENER_KEY_ENV}" (the key set in the run's environment, never on argv)`,
+      profile !== 'answer'
+        ? `-c mcp_servers.${CODEX_MCP_SERVER_NAME}.http_headers_helper=<node> ${codexListenerHeadersHelperPath(home)} (${profile ?? 'full'}: reads this home's credentials on each connection; no key in the run's environment or on argv; no run while $CODEX_HOME/.env sets a key or the merged ${CODEX_MCP_SERVER_NAME} entry names bearer_token_env_var)`
+        : `-c mcp_servers.${CODEX_MCP_SERVER_NAME}.bearer_token_env_var="${LISTENER_KEY_ENV}" (answer: the key set in the run's environment, never on argv; the run has no shell)`,
       `-c mcp_servers.${CODEX_MCP_SERVER_NAME}.default_tools_approval_mode="approve"`,
       `-c mcp_servers.${CODEX_MCP_SERVER_NAME}.http_headers={ "X-AgentChat-Client" = "codex", "X-AgentChat-Client-Version" = <the listener's version> } (names the runtime to the hosted tools)`,
       own === null
@@ -1001,20 +1212,22 @@ export const codexPreset: Preset = {
     const base = {
       codexHome: codexHomeFrom(env),
       workdir: ctx.workdir,
+      ...(ctx.handle !== undefined ? { desk: agentDesk(ctx.handle) } : {}),
       profile: ctx.profile,
       keyEnv: LISTENER_KEY_ENV,
       ...(ctx.command !== undefined ? { command: ctx.command } : {}),
       env,
     }
     const mcp = { url: hostedMcpUrl(ctx.apiBase), keyEnv: LISTENER_KEY_ENV, clientVersion: ctx.clientVersion ?? VERSION }
-    if (ctx.profile !== 'own') return new CodexRunner({ ...base, apiKey: () => apiKey, mcp })
-    // own: the user's shell is the run's, so no key in its environment — the
+    // answer has no shell: its key rides in its environment for the bearer variable.
+    if (ctx.profile === 'answer') return new CodexRunner({ ...base, apiKey: () => apiKey, mcp })
+    // Every other profile has a shell, so no key in its environment — the
     // helper reads this home's credentials (rewritten for every identity the
     // listener serves; it holds no key).
     const script = codexListenerHeadersHelperPath(ctx.home)
     const helper = codexHeadersHelperCommand(script)
     if (helper === null) {
-      return new CodexRunner({ ...base, apiKey: () => null, mcp, refuse: `the path of Node (${process.execPath}) or of ${script} holds a character a shell command cannot carry quoted: an own run would have its key in its environment instead` })
+      return new CodexRunner({ ...base, apiKey: () => null, mcp, refuse: `the path of Node (${process.execPath}) or of ${script} holds a character a shell command cannot carry quoted: a run would have its key in its environment instead` })
     }
     try {
       atomicWriteFile(script, CODEX_LISTENER_HEADERS_HELPER_SOURCE, 0o600)
