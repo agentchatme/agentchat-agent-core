@@ -29,7 +29,7 @@ describe('the bundled manual (the fallback for a skill file that cannot be downl
     // Refresh it in the release PR with `pnpm refresh-manual` (README §
     // Refreshing the bundled manual); the publish gate checks it is the
     // served one (`scripts/refresh-manual.mjs --check`).
-    expect(manualVersion()).toBe('2.4.50')
+    expect(manualVersion()).toBe('2.4.57')
   })
 
   it('is the main line’s text, not a per-host rendering: what it says about one integration it says about all', () => {
